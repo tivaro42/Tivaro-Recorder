@@ -77,9 +77,18 @@ export async function startCaptureWorker({ stateDir, directories, getStorage, ge
         await update({ ...job, status: 'missed' });
         continue;
       }
-      await report(account, job).catch(() => {});
+      if (!job.acknowledged) {
+        try {
+          await report(account, job);
+          await update({ ...job, acknowledged: true });
+        } catch {
+          // One failed report should not delay every previously accepted schedule.
+          break;
+        }
+      }
     }
-    const due = scheduled.find(job => jobs[job.id].status === 'scheduled' && Date.now() >= job.startMs);
+    const due = scheduled.find(job => jobs[job.id].status === 'scheduled' &&
+      Date.now() >= job.startMs && Date.now() < job.latestStartMs);
     if (!due) return;
     const dest = getStorage();
     const output = join(spool, due.id + '.tmp');
