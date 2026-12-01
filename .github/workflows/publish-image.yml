@@ -7,6 +7,7 @@ on:
       - Dockerfile
       - server.mjs
       - storage.mjs
+      - capture.mjs
       - public/**
       - .github/workflows/publish-image.yml
   workflow_dispatch:

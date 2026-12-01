@@ -1,6 +1,7 @@
 import { execFile } from 'node:child_process';
+import { constants } from 'node:fs';
 import { randomBytes } from 'node:crypto';
-import { lstat, mkdtemp, open, readFile, readdir, rename, rm, unlink, writeFile } from 'node:fs/promises';
+import { copyFile, lstat, mkdtemp, open, readFile, readdir, rename, rm, unlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
 
@@ -57,7 +58,7 @@ async function withSmb(config, operation) {
       '--client-protection=encrypt', '--option=client min protocol=SMB3', '-t', '5',
     ];
     if (config.folder) args.push('-D', config.folder.replaceAll('/', '\\'));
-    const run = command => exec('smbclient', [...args, '-c', command], { env: { ...process.env, LC_ALL: 'C' }, timeout: 8000, maxBuffer: 512_000 });
+    const run = (command, timeout = 8000) => exec('smbclient', [...args, '-c', command], { env: { ...process.env, LC_ALL: 'C' }, timeout, maxBuffer: 512_000 });
     return await operation(run, temporary);
   } catch (error) {
     const diagnostic = `${error.stdout ?? ''}\n${error.stderr ?? ''}`;
@@ -156,4 +157,39 @@ export async function saveStorage(path, config) {
   const temporary = path + '.tmp';
   await writeFile(temporary, JSON.stringify(config), { mode: 0o600 });
   await rename(temporary, path);
+}
+
+export async function commitCapture(config, directories, spool, name) {
+  if (!recordingName(name)) throw new Error('Invalid recording filename.');
+  const temporaryName = name + '.partial';
+  if (config.mode === 'smb') {
+    await withSmb(config, async run => {
+      // smbclient reads the spool directly without a second copy in /tmp.
+      const remote = (command, timeout) => run(command, timeout).then(result => {
+        if (/NT_STATUS_/.test(result.stdout + result.stderr)) throw new Error('SMB transfer failed');
+        return result.stdout;
+      });
+      try {
+        if (!/^\/[A-Za-z0-9_./-]+$/.test(spool)) throw new Error('Invalid spool path');
+        await remote(`put ${spool} "${temporaryName}"`, 30 * 60_000);
+        const info = await remote(`allinfo "${temporaryName}"`);
+        const size = /stream:\s*\[::\$DATA\],\s*(\d+) bytes/i.exec(info)?.[1];
+        if (Number(size) !== (await lstat(spool)).size) throw new Error('SMB size verification failed');
+        await remote(`rename "${temporaryName}" "${name}"`);
+      } catch (error) {
+        await remote(`del "${temporaryName}"`).catch(() => {});
+        throw error;
+      }
+    });
+    return;
+  }
+  const directory = directories[config.mode];
+  const temporary = join(directory, temporaryName);
+  await copyFile(spool, temporary, constants.COPYFILE_EXCL);
+  try {
+    await rename(temporary, join(directory, name));
+  } catch (error) {
+    await unlink(temporary).catch(() => {});
+    throw error;
+  }
 }

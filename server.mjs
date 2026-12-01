@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { isIPv4 } from 'node:net';
 import { networkInterfaces } from 'node:os';
 import { promisify } from 'node:util';
+import { startCaptureWorker } from './capture.mjs';
 import { deleteRecording, listRecordings, saveStorage, storageConfig, testStorage } from './storage.mjs';
 
 const name = (process.env.RECORDER_NAME || 'Home Recorder').trim().slice(0, 80) || 'Home Recorder';
@@ -267,6 +268,7 @@ try {
   if (error.code !== 'ENOENT') throw error;
   await save(newIdentity());
 }
+let approvedSources;
 let expiresAtMs = 0;
 let status = 'Connecting to Tivaro';
 
@@ -293,6 +295,7 @@ async function refresh() {
       const { sources } = await api('recorderSources', {
         profileUid: identity.profileUid, recorderId: identity.recorderId,
       });
+      approvedSources = sources;
       status = `Connected · ${sources.length} approved live IPTV source(s) available`;
       return;
     }
@@ -313,6 +316,7 @@ async function refresh() {
     status = 'Waiting for approval';
   } catch (error) {
     if (error.code === 'recorder-sign-in-required') {
+      approvedSources = undefined;
       await save(newIdentity());
       expiresAtMs = 0;
       status = 'Recorder access revoked or expired. Preparing a new pairing code.';
@@ -597,3 +601,10 @@ for (const address of listeners) {
 }
 
 poll();
+
+await startCaptureWorker({
+  stateDir, directories, getStorage: () => storage, api,
+  getAccount: () => identity.recorderId ? {
+    recorderId: identity.recorderId, profileUid: identity.profileUid, sources: approvedSources,
+  } : null,
+});

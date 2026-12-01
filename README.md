@@ -62,9 +62,15 @@ remove a file. Use a dedicated recordings directory since this view also shows
 supported video files you placed there yourself. **Settings** opens Tivaro
 pairing, storage, and the local admin account.
 
-The current Tivaro app schedules recordings on Android. Docker capture still
-needs recording-job support in Tivaro, the account API, and the Docker service.
-Pairing alone does not redirect Android recordings.
+The Google-account recording preview requires the matching Tivaro Android and
+Firebase changes. After pairing an approved Xtream source and saving storage,
+choose **Record on Home Recorder** from a live or future programme in the guide.
+The recorder captures one direct MPEG-TS stream at a time and reports status to
+Firebase. The provider must serve MPEG-TS directly without redirecting. SMB
+recordings spool to the Docker state volume and transfer after capture.
+
+Local discovery, account-free recording, streamed playback and resume sync
+are outside this preview.
 
 ## Image publishing
 
