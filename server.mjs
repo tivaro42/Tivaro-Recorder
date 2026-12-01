@@ -1,7 +1,8 @@
 import { createServer } from 'node:http';
-import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
+import { randomBytes, scrypt, scryptSync, timingSafeEqual } from 'node:crypto';
 import { readFile, rename, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { promisify } from 'node:util';
 import { saveStorage, storageConfig, testStorage } from './storage.mjs';
 
 const name = (process.env.RECORDER_NAME || 'Home Recorder').trim().slice(0, 80) || 'Home Recorder';
@@ -13,11 +14,125 @@ const directories = {
   local: process.env.RECORDER_LOCAL_DIR || '/local-recordings',
   host: process.env.RECORDINGS_DIR || '/recordings',
 };
-const adminPassword = process.env.RECORDER_ADMIN_PASSWORD || '';
-if (adminPassword.length < 16) throw new Error('Set RECORDER_ADMIN_PASSWORD to at least 16 characters.');
-const digest = value => createHash('sha256').update(value).digest();
-const adminAuthorization = digest('Basic ' + Buffer.from(`admin:${adminPassword}`).toString('base64'));
+const port = Number(process.env.PORT || 8787);
+const adminPath = join(stateDir, 'admin.json');
+const derive = promisify(scrypt);
 const formToken = randomBytes(32).toString('hex');
+let admin;
+try {
+  const saved = JSON.parse(await readFile(adminPath, 'utf8'));
+  if (!/^[a-f0-9]{32}$/.test(saved.salt) || !/^[a-f0-9]{64}$/.test(saved.hash)) {
+    throw new Error('Invalid recorder admin settings.');
+  }
+  admin = { salt: Buffer.from(saved.salt, 'hex'), hash: Buffer.from(saved.hash, 'hex') };
+} catch (error) {
+  if (error.code !== 'ENOENT') throw error;
+  const legacyPassword = process.env.RECORDER_ADMIN_PASSWORD;
+  if (legacyPassword) {
+    const salt = randomBytes(16);
+    const hash = scryptSync(legacyPassword, salt, 32);
+    await persistAdmin(salt, hash);
+  }
+}
+let settingPassword = false;
+let pendingLogins = 0;
+
+async function persistAdmin(salt, hash) {
+  const temporary = adminPath + '.tmp';
+  await writeFile(temporary, JSON.stringify({ salt: salt.toString('hex'), hash: hash.toString('hex') }), { mode: 0o600 });
+  await rename(temporary, adminPath);
+  admin = { salt, hash };
+}
+
+async function authenticated(header) {
+  const encoded = /^Basic ([A-Za-z0-9+/=]{1,800})$/i.exec(header ?? '')?.[1];
+  if (!encoded || pendingLogins >= 2) return false;
+  const credentials = Buffer.from(encoded, 'base64').toString('utf8');
+  if (!credentials.startsWith('admin:')) return false;
+  pendingLogins++;
+  try {
+    const hash = await derive(credentials.slice(6), admin.salt, 32);
+    return timingSafeEqual(hash, admin.hash);
+  } finally {
+    pendingLogins--;
+  }
+}
+
+async function formFields(request) {
+  if (request.headers['content-type']?.split(';', 1)[0].trim() !== 'application/x-www-form-urlencoded') {
+    return { status: 415 };
+  }
+  let size = 0;
+  const chunks = [];
+  for await (const chunk of request) {
+    size += chunk.length;
+    if (size > 16_384) return { status: 413 };
+    chunks.push(chunk);
+  }
+  const fields = new URLSearchParams(Buffer.concat(chunks).toString('utf8'));
+  return fields.get('token') === formToken ? { fields } : { status: 403 };
+}
+
+function passwordPage(response, notice = '', status = 200) {
+  response.writeHead(status, { 'Content-Type': 'text/html; charset=utf-8' });
+  response.end(`<!doctype html><html lang="en"><meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Tivaro Home Recorder setup</title><main><h1>Create your recorder admin password</h1>
+    <p>Use at least 16 characters. Your username is admin.</p>
+    ${notice ? `<p role="status">${escapeHtml(notice)}</p>` : ''}
+    <form method="post" action="/setup">
+      <input type="hidden" name="token" value="${formToken}">
+      <p><label>Password <input name="password" type="password" autocomplete="new-password" minlength="16" maxlength="128" required></label></p>
+      <p><label>Confirm password <input name="confirmation" type="password" autocomplete="new-password" maxlength="128" required></label></p>
+      <button>Create password</button>
+    </form></main></html>`);
+}
+
+async function setupAdmin(request, response, host) {
+  const loopback = [`localhost:${port}`, `127.0.0.1:${port}`].includes(host);
+  const privatePort = (process.env.RECORDER_BIND || '127.0.0.1') === '127.0.0.1';
+  if (!loopback || !privatePort) {
+    response.writeHead(403).end('Create the admin password at http://localhost:8787 with RECORDER_BIND set to 127.0.0.1. You can use an SSH tunnel.');
+    return;
+  }
+  if (request.method === 'GET' && request.url === '/') {
+    passwordPage(response);
+    return;
+  }
+  if (request.method !== 'POST' || request.url !== '/setup') {
+    response.writeHead(404).end();
+    return;
+  }
+  if (request.headers.origin && request.headers.origin !== `http://${host}`) {
+    response.writeHead(403).end();
+    return;
+  }
+  if (settingPassword) {
+    response.writeHead(409).end('Password setup is already running.');
+    return;
+  }
+  settingPassword = true;
+  try {
+    const { fields, status } = await formFields(request);
+    if (!fields) {
+      response.writeHead(status).end();
+      return;
+    }
+    const password = fields.get('password') ?? '';
+    if (password.length < 16 || password.length > 128 || password !== fields.get('confirmation')) {
+      passwordPage(response, 'Enter a matching password of 16 to 128 characters.', 400);
+      return;
+    }
+    const salt = randomBytes(16);
+    await persistAdmin(salt, await derive(password, salt, 32));
+    response.writeHead(303, { Location: '/' }).end();
+  } catch {
+    if (!response.destroyed) passwordPage(response, 'Could not save the admin password. Check the recorder state volume.', 500);
+  } finally {
+    settingPassword = false;
+  }
+}
+
 let storage;
 try {
   storage = JSON.parse(await readFile(storagePath, 'utf8'));
@@ -25,7 +140,6 @@ try {
   if (error.code !== 'ENOENT') throw error;
 }
 let storageBusy = false;
-const port = Number(process.env.PORT || 8787);
 
 function newIdentity() {
   return { code: randomBytes(10).toString('hex'), secret: randomBytes(32).toString('hex') };
@@ -155,12 +269,16 @@ createServer(async (request, response) => {
   response.setHeader('Content-Security-Policy', "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'");
   response.setHeader('Referrer-Policy', 'no-referrer');
   response.setHeader('X-Content-Type-Options', 'nosniff');
-  if (host !== allowedHost && host !== `127.0.0.1:${port}`) {
+  if (host !== allowedHost && host !== `127.0.0.1:${port}` && host !== `localhost:${port}`) {
     response.writeHead(421).end('Set RECORDER_HOST to the exact browser hostname and port.');
     return;
   }
-  if (!timingSafeEqual(digest(request.headers.authorization || ''), adminAuthorization)) {
-    response.writeHead(401, { 'WWW-Authenticate': 'Basic realm="Tivaro Home Recorder"' }).end('Recorder admin sign-in required.');
+  if (!admin) {
+    await setupAdmin(request, response, host);
+    return;
+  }
+  if (!await authenticated(request.headers.authorization)) {
+    response.writeHead(401, { 'WWW-Authenticate': 'Basic realm="Tivaro Home Recorder", charset="UTF-8"' }).end('Recorder admin sign-in required.');
     return;
   }
   if (request.method === 'GET' && ['/', '/?saved'].includes(request.url)) {
@@ -171,10 +289,6 @@ createServer(async (request, response) => {
     response.writeHead(404).end();
     return;
   }
-  if (request.headers['content-type']?.split(';', 1)[0].trim() !== 'application/x-www-form-urlencoded') {
-    response.writeHead(415).end();
-    return;
-  }
   if (storageBusy) {
     page(response, storage, 'A storage test is already running. Try again shortly.', 409);
     return;
@@ -182,17 +296,9 @@ createServer(async (request, response) => {
   storageBusy = true;
   let config = storage ?? { mode: 'local' };
   try {
-    let body = '';
-    for await (const chunk of request) {
-      body += chunk;
-      if (body.length > 16_384) {
-        response.writeHead(413).end();
-        return;
-      }
-    }
-    const fields = new URLSearchParams(body);
-    if (fields.get('token') !== formToken) {
-      response.writeHead(403).end();
+    const { fields, status } = await formFields(request);
+    if (!fields) {
+      response.writeHead(status).end();
       return;
     }
     const action = fields.get('action');

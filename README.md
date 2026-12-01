@@ -5,23 +5,26 @@ Tivaro Firebase Hosting site and account API. Capture and playback are pending.
 
 ## Deploy in Dockhand
 
-Paste [compose.yaml](compose.yaml) into a new stack on the Docker host. Add a
-stack secret named `RECORDER_ADMIN_PASSWORD` with a unique password of at least
-16 characters. Deploy the stack. The default configuration binds port 8787 to
-the Docker host's loopback interface and provides a Docker volume for storage.
+Paste [compose.yaml](compose.yaml) into a new stack on the Docker host and
+deploy it. The default binds port 8787 to loopback and provides a Docker volume
+for recordings. Open http://localhost:8787 on the Docker host. The first page
+asks you to create the admin password. Once saved, sign in as `admin`.
 
-Open http://localhost:8787 on the Docker host and sign in as `admin` with the
-stack password. To open it from another computer, forward the port over SSH:
+To set up from another computer, forward the port over SSH and open
+http://localhost:8787 in that computer's browser:
 
 ```sh
 ssh -L 8787:127.0.0.1:8787 user@docker-host
 ```
 
-Then open http://localhost:8787 in that computer's browser. For access from a
-phone, use a trusted HTTPS reverse proxy on your home network. Set
-`RECORDER_HOST` to the exact browser hostname and port and configure the proxy
-to forward that Host header. Keep the setup port off the public internet.
-Use the SSH tunnel or HTTPS proxy when entering passwords remotely.
+First-run setup requires the loopback binding. After you create the password,
+you can use a trusted HTTPS reverse proxy on your home network. Set
+`RECORDER_HOST` to its browser hostname and port and forward that Host header.
+Keep the setup port off the public internet.
+
+If upgrading from the previous release, keep the old `RECORDER_ADMIN_PASSWORD`
+for the first start. The recorder migrates it to a salted password hash in the
+state volume. After confirming you can sign in, remove the old stack secret.
 
 ## Pair and choose storage
 
