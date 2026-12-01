@@ -18,7 +18,6 @@ const directories = {
 };
 const port = Number(process.env.PORT || 8787);
 const bind = process.env.RECORDER_BIND || '127.0.0.1';
-const privatePort = bind === '127.0.0.1';
 const isLanAddress = address => {
   if (!isIPv4(address)) return false;
   const [first, second] = address.split('.').map(Number);
@@ -26,7 +25,6 @@ const isLanAddress = address => {
     (first === 192 && second === 168);
 };
 const automaticLan = process.env.RECORDER_DISCOVER_LAN === '1';
-const lanPort = isLanAddress(bind);
 const listeners = automaticLan ? await localListeners() : ['0.0.0.0'];
 
 async function localListeners() {
@@ -44,7 +42,13 @@ async function localListeners() {
   if (addresses.size === 1) console.warn('No private IPv4 address on a default-route interface. Setup is available on localhost.');
   return [...addresses];
 }
-const allowedHost = process.env.RECORDER_HOST || `${privatePort ? 'localhost' : bind}:${port}`;
+function recorderFormOrigin(request) {
+  // Use the listener address for form submissions instead of trusting the Host header.
+  const address = automaticLan ? request.socket.localAddress : bind;
+  const origin = request.headers.origin;
+  return origin === `http://${address}:${port}` ||
+    (address === '127.0.0.1' && origin === `http://localhost:${port}`);
+}
 const adminPath = join(stateDir, 'admin.json');
 const derive = promisify(scrypt);
 const formToken = randomBytes(32).toString('hex');
@@ -118,19 +122,7 @@ function passwordPage(response, notice = '', status = 200) {
     </form></main></html>`);
 }
 
-async function setupAdmin(request, response, host) {
-  const loopback = [`localhost:${port}`, `127.0.0.1:${port}`].includes(host);
-  const client = request.socket.remoteAddress?.replace(/^::ffff:/, '') ?? '';
-  const localAddress = request.socket.localAddress;
-  const lanHost = automaticLan
-    ? isLanAddress(localAddress) && host === `${localAddress}:${port}`
-    : lanPort && host === `${bind}:${port}`;
-  const fromLan = lanHost && (client === '127.0.0.1' || isLanAddress(client));
-  const fromLoopback = loopback && (automaticLan ? localAddress === '127.0.0.1' : privatePort);
-  if (!fromLoopback && !fromLan) {
-    response.writeHead(403).end('Open the recorder directly on its private LAN address, or use its loopback binding.');
-    return;
-  }
+async function setupAdmin(request, response) {
   if (request.method === 'GET' && request.url === '/') {
     passwordPage(response);
     return;
@@ -139,8 +131,8 @@ async function setupAdmin(request, response, host) {
     response.writeHead(404).end();
     return;
   }
-  if (request.headers.origin && ![`http://${host}`, `https://${host}`].includes(request.headers.origin)) {
-    response.writeHead(403).end();
+  if (!recorderFormOrigin(request)) {
+    response.writeHead(403).end('Open the recorder by its Docker host IP address to save changes.');
     return;
   }
   if (settingPassword) {
@@ -299,19 +291,10 @@ function page(response, config, notice, codeStatus = 200) {
 }
 
 async function handleRequest(request, response) {
-  const host = request.headers.host || '';
   response.setHeader('Cache-Control', 'no-store');
   response.setHeader('Content-Security-Policy', "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'");
-  response.setHeader('Referrer-Policy', 'no-referrer');
+  response.setHeader('Referrer-Policy', 'same-origin');
   response.setHeader('X-Content-Type-Options', 'nosniff');
-  const directHost = automaticLan
-    ? host === `${request.socket.localAddress}:${port}` ||
-      (request.socket.localAddress === '127.0.0.1' && host === `localhost:${port}`)
-    : host === allowedHost || host === `127.0.0.1:${port}` || host === `localhost:${port}`;
-  if (!directHost) {
-    response.writeHead(421).end('Open the recorder using its Docker host IP address and port.');
-    return;
-  }
   if (automaticLan) {
     const client = request.socket.remoteAddress?.replace(/^::ffff:/, '') ?? '';
     if (client !== '127.0.0.1' && !isLanAddress(client)) {
@@ -320,7 +303,7 @@ async function handleRequest(request, response) {
     }
   }
   if (!admin) {
-    await setupAdmin(request, response, host);
+    await setupAdmin(request, response);
     return;
   }
   if (!await authenticated(request.headers.authorization)) {
@@ -333,6 +316,10 @@ async function handleRequest(request, response) {
   }
   if (request.method !== 'POST' || request.url !== '/storage') {
     response.writeHead(404).end();
+    return;
+  }
+  if (!recorderFormOrigin(request)) {
+    response.writeHead(403).end('Open the recorder by its Docker host IP address to save changes.');
     return;
   }
   if (storageBusy) {

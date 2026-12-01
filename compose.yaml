@@ -1,6 +1,7 @@
 services:
   recorder:
     image: ghcr.io/tivaro42/tivaro-recorder:latest
+    pull_policy: always
     restart: unless-stopped
     init: true
     network_mode: host
