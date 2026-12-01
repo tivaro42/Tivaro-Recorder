@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { isIPv4 } from 'node:net';
 import { networkInterfaces } from 'node:os';
 import { promisify } from 'node:util';
-import { saveStorage, storageConfig, testStorage } from './storage.mjs';
+import { deleteRecording, listRecordings, saveStorage, storageConfig, testStorage } from './storage.mjs';
 
 const name = (process.env.RECORDER_NAME || 'Home Recorder').trim().slice(0, 80) || 'Home Recorder';
 const origin = 'https://tivaro-ce352.web.app';
@@ -84,19 +84,36 @@ async function persistAdmin(username, salt, hash) {
   admin = { username, salt, hash };
 }
 
-async function authenticated(header) {
-  const encoded = /^Basic ([A-Za-z0-9+/=]{1,800})$/i.exec(header ?? '')?.[1];
-  if (!encoded || pendingLogins >= 2) return false;
-  const credentials = Buffer.from(encoded, 'base64').toString('utf8');
-  const separator = credentials.indexOf(':');
-  if (separator === -1 || credentials.slice(0, separator) !== admin.username) return false;
+async function validPassword(username, password) {
+  if (username !== admin.username || typeof password !== 'string' || !password ||
+      password.length > 512 || pendingLogins >= 2) return false;
   pendingLogins++;
   try {
-    const hash = await derive(credentials.slice(separator + 1), admin.salt, 32);
+    const hash = await derive(password, admin.salt, 32);
     return timingSafeEqual(hash, admin.hash);
   } finally {
     pendingLogins--;
   }
+}
+
+const sessions = new Map();
+const sessionAge = 12 * 60 * 60;
+function sessionId(request) {
+  return /(?:^|; *)tivaro_session=([a-f0-9]{64})(?:;|$)/.exec(request.headers.cookie ?? '')?.[1];
+}
+function signedIn(request) {
+  const id = sessionId(request);
+  const expiry = sessions.get(id);
+  if (expiry > Date.now()) return true;
+  sessions.delete(id);
+  return false;
+}
+function startSession(response) {
+  for (const [id, expiry] of sessions) if (expiry <= Date.now()) sessions.delete(id);
+  if (sessions.size >= 32) sessions.delete(sessions.keys().next().value);
+  const id = randomBytes(32).toString('hex');
+  sessions.set(id, Date.now() + sessionAge * 1000);
+  response.setHeader('Set-Cookie', `tivaro_session=${id}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${sessionAge}`);
 }
 
 async function formFields(request) {
@@ -147,6 +164,37 @@ function passwordPage(response, notice = '', status = 200, username = '') {
     </form></section>`, status);
 }
 
+function signInPage(response, notice = '', status = 200) {
+  render(response, 'Sign in', `<section class="card setup">
+    <h1>Sign in</h1><p class="muted">Manage your Tivaro Home Recorder.</p>
+    ${notice ? `<p class="notice" role="alert">${escapeHtml(notice)}</p>` : ''}
+    <form method="post" action="/login">
+      <input type="hidden" name="token" value="${formToken}">
+      <label class="field">Username <input name="username" autocomplete="username" maxlength="32" autocapitalize="none" required></label>
+      <label class="field">Password <input name="password" type="password" autocomplete="current-password" required></label>
+      <button>Sign in</button>
+    </form></section>`, status);
+}
+
+async function signIn(request, response) {
+  try {
+    const { fields, status } = await formFields(request);
+    if (!fields) {
+      response.writeHead(status).end();
+      return;
+    }
+    if (!await validPassword(fields.get('username')?.trim(), fields.get('password'))) {
+      signInPage(response, 'The username or password is incorrect.', 401);
+      return;
+    }
+    sessions.delete(sessionId(request));
+    startSession(response);
+    response.writeHead(303, { Location: '/' }).end();
+  } catch {
+    if (!response.destroyed) signInPage(response, 'Unable to sign in. Try again.', 500);
+  }
+}
+
 async function setupAdmin(request, response) {
   if (request.method === 'GET' && request.url === '/') {
     passwordPage(response);
@@ -183,6 +231,7 @@ async function setupAdmin(request, response) {
     }
     const salt = randomBytes(16);
     await persistAdmin(username, salt, await derive(password, salt, 32));
+    startSession(response);
     response.writeHead(303, { Location: '/' }).end();
   } catch {
     if (!response.destroyed) passwordPage(response, 'Could not save the admin password. Check the recorder state volume.', 500);
@@ -198,6 +247,7 @@ try {
   if (error.code !== 'ENOENT') throw error;
 }
 let storageBusy = false;
+let storageRevision = randomBytes(16).toString('hex');
 
 function newIdentity() {
   return { code: randomBytes(10).toString('hex'), secret: randomBytes(32).toString('hex') };
@@ -308,15 +358,78 @@ function storageForm(config, notice) {
       </div></form>`;
 }
 
+function navigation(current) {
+  return `<nav class="nav" aria-label="Recorder">
+    ${storage ? `<a href="/" ${current === 'recordings' ? 'aria-current="page"' : ''}>Recordings</a>` : ''}
+    <a href="/settings" ${current === 'settings' ? 'aria-current="page"' : ''}>Settings</a>
+    <form method="post" action="/logout">
+      <input type="hidden" name="token" value="${formToken}">
+      <button class="secondary">Sign out</button>
+    </form></nav>`;
+}
+
+async function recordingsPage(response, notice = '', confirmName = '') {
+  const revision = storageRevision;
+  let files;
+  try {
+    files = await listRecordings(storage, directories);
+  } catch {
+    render(response, 'Recordings', `${navigation('recordings')}<section class="card"><h1>Recordings</h1>
+      <p role="alert">Could not read the saved destination. <a href="/settings">Check storage settings</a>.</p></section>`, 503);
+    return;
+  }
+  if (confirmName && files.some(file => file.name === confirmName)) {
+    render(response, 'Delete recording', `${navigation('recordings')}<section class="card setup">
+      <h1>Delete recording?</h1><p>${escapeHtml(confirmName)}</p>
+      <p class="muted">This permanently deletes the file from your recording destination.</p>
+      <form method="post" action="/recordings/delete">
+        <input type="hidden" name="token" value="${formToken}">
+        <input type="hidden" name="storage" value="${revision}">
+        <input type="hidden" name="name" value="${escapeHtml(confirmName)}">
+        <div class="actions"><a href="/" class="button secondary">Cancel</a><button class="danger">Delete recording</button></div>
+      </form></section>`);
+    return;
+  }
+  const formatSize = new Intl.NumberFormat(undefined, { style: 'unit', unit: 'megabyte', maximumFractionDigits: 1 });
+  const list = files.sort((a, b) => a.name.localeCompare(b.name)).map(file => `<li>
+    <div><strong>${escapeHtml(file.name)}</strong><small>${formatSize.format(file.size / 1_000_000)}</small></div>
+    <a class="button secondary" href="/recordings/delete?name=${encodeURIComponent(file.name)}">Delete</a></li>`).join('');
+  render(response, 'Recordings', `${navigation('recordings')}<section class="card"><h1>Recordings</h1>
+    ${notice || confirmName ? `<p class="notice" role="status">${escapeHtml(notice || 'Recording not found.')}</p>` : ''}
+    ${list ? `<ul class="recordings">${list}</ul>` : '<p class="muted">No recordings in this destination yet.</p>'}
+    </section>`);
+}
+
+async function removeRecording(request, response) {
+  const { fields, status } = await formFields(request).catch(() => ({ status: 400 }));
+  if (!fields) {
+    response.writeHead(status).end();
+    return;
+  }
+  if (storageBusy || !storage || fields.get('storage') !== storageRevision) {
+    response.writeHead(409).end('The storage destination changed or is busy. Return to Recordings and try again.');
+    return;
+  }
+  storageBusy = true;
+  try {
+    await deleteRecording(storage, directories, fields.get('name'));
+    response.writeHead(303, { Location: '/?deleted' }).end();
+  } catch {
+    await recordingsPage(response, 'The recording could not be deleted. Check that it exists and that the recorder has delete permission.');
+  } finally {
+    storageBusy = false;
+  }
+}
+
 function page(response, config, notice, codeStatus = 200) {
   const code = !identity.recorderId && expiresAtMs > Date.now() ? identity.code : null;
   const pairing = code ? `<p class="muted">Pairing code</p><strong class="code">${code.match(/.{4}/g).join('-')}</strong>
     <a class="button" href="${origin}/#recorder=${code}">Open Tivaro sign-in</a>` : '';
-  render(response, name, `<h1>${escapeHtml(name)}</h1>
+  render(response, name, `${navigation('settings')}<h1>${escapeHtml(name)}</h1>
     <div class="dashboard"><aside class="sidebar"><section class="card">
       <h2>Tivaro connection</h2>
       <p class="muted">${escapeHtml(status)}</p>${pairing}
-      <p><a href="/">Refresh status</a></p></section>
+      <p><a href="/settings">Refresh status</a></p></section>
       <section class="card"><h2>Admin account</h2>
         <form method="post" action="/account">
           <input type="hidden" name="token" value="${formToken}">
@@ -346,8 +459,12 @@ async function changeUsername(request, response) {
       page(response, storage ?? { mode: 'local' }, 'Enter a username of 1 to 32 supported characters.', 400);
       return;
     }
-    if (username !== admin.username) await persistAdmin(username, admin.salt, admin.hash);
-    response.writeHead(303, { Location: '/' }).end();
+    if (username !== admin.username) {
+      await persistAdmin(username, admin.salt, admin.hash);
+      sessions.clear();
+      startSession(response);
+    }
+    response.writeHead(303, { Location: '/settings' }).end();
   } catch {
     if (!response.destroyed) page(response, storage ?? { mode: 'local' }, 'Could not save the username.', 500);
   } finally {
@@ -377,24 +494,56 @@ async function handleRequest(request, response) {
     await setupAdmin(request, response);
     return;
   }
-  if (!await authenticated(request.headers.authorization)) {
-    response.writeHead(401, { 'WWW-Authenticate': 'Basic realm="Tivaro Home Recorder", charset="UTF-8"' }).end('Recorder admin sign-in required.');
+  if (request.method === 'POST' && !recorderFormOrigin(request)) {
+    response.writeHead(403).end('Open the recorder by its Docker host IP address to save changes.');
     return;
   }
-  if (request.method === 'GET' && ['/', '/?saved'].includes(request.url)) {
-    page(response, storage ?? { mode: 'local' }, request.url === '/?saved' ? 'Storage tested and saved.' : '');
+  if (request.method === 'POST' && request.url === '/login') {
+    await signIn(request, response);
     return;
   }
-  if (request.method !== 'POST' || !['/storage', '/account'].includes(request.url)) {
+  if (!signedIn(request)) {
+    signInPage(response);
+    return;
+  }
+  const url = new URL(request.url, 'http://localhost');
+  if (request.method === 'GET' && url.pathname === '/') {
+    if (storage) await recordingsPage(response, url.searchParams.has('deleted') ? 'Recording deleted.' : '');
+    else page(response, { mode: 'local' });
+    return;
+  }
+  if (request.method === 'GET' && url.pathname === '/settings') {
+    page(response, storage ?? { mode: 'local' });
+    return;
+  }
+  if (storage && request.method === 'GET' && url.pathname === '/recordings/delete') {
+    await recordingsPage(response, '', url.searchParams.get('name'));
+    return;
+  }
+  if (request.method !== 'POST') {
     response.writeHead(404).end();
     return;
   }
-  if (!recorderFormOrigin(request)) {
-    response.writeHead(403).end('Open the recorder by its Docker host IP address to save changes.');
+  if (request.url === '/logout') {
+    const { fields, status } = await formFields(request).catch(() => ({ status: 400 }));
+    if (!fields) {
+      response.writeHead(status).end();
+      return;
+    }
+    sessions.delete(sessionId(request));
+    response.writeHead(303, { Location: '/', 'Set-Cookie': 'tivaro_session=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0' }).end();
+    return;
+  }
+  if (request.url === '/recordings/delete') {
+    await removeRecording(request, response);
     return;
   }
   if (request.url === '/account') {
     await changeUsername(request, response);
+    return;
+  }
+  if (request.url !== '/storage') {
+    response.writeHead(404).end();
     return;
   }
   if (storageBusy) {
@@ -426,7 +575,8 @@ async function handleRequest(request, response) {
         throw new Error('The test passed, but the recorder could not save its settings.');
       }
       storage = config;
-      response.writeHead(303, { Location: '/?saved' }).end();
+      storageRevision = randomBytes(16).toString('hex');
+      response.writeHead(303, { Location: '/' }).end();
       return;
     }
     page(response, config, 'Storage test passed. The recorder created, read, and deleted a test file.');
@@ -437,6 +587,13 @@ async function handleRequest(request, response) {
   }
 }
 
-for (const address of listeners) createServer(handleRequest).listen(port, address);
+for (const address of listeners) {
+  createServer((request, response) => {
+    handleRequest(request, response).catch(() => {
+      if (!response.headersSent) response.writeHead(500).end('The recorder could not process the request.');
+      else response.destroy();
+    });
+  }).listen(port, address);
+}
 
 poll();

@@ -54,6 +54,18 @@ the recorder user. Restrict Docker host and backup access to that volume.
 Revoke Tivaro access from **Home Recorder → Manage paired recorder** on the
 Tivaro website.
 
+## Manage recordings
+
+After saving storage, the **Recordings** page lists supported video files
+directly inside the configured destination. Select **Delete** and confirm to
+remove a file. Use a dedicated recordings directory since this view also shows
+supported video files you placed there yourself. **Settings** opens Tivaro
+pairing, storage, and the local admin account.
+
+The current Tivaro app schedules recordings on Android. Docker capture still
+needs recording-job support in Tivaro, the account API, and the Docker service.
+Pairing alone does not redirect Android recordings.
+
 ## Image publishing
 
 The **Publish recorder image** workflow publishes AMD64 and ARM64 images to

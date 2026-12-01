@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { mkdtemp, open, readFile, rename, rm, unlink, writeFile } from 'node:fs/promises';
+import { lstat, mkdtemp, open, readFile, readdir, rename, rm, unlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
 
@@ -45,22 +45,42 @@ async function testDirectory(directory, filename) {
   }
 }
 
-async function testSmb(config, filename) {
+async function withSmb(config, operation) {
   const temporary = await mkdtemp('/tmp/tivaro-smb-');
   const authFile = join(temporary, 'auth');
   try {
     await writeFile(authFile, [
       `username = ${config.username}`, `password = ${config.password}`, `domain = ${config.domain}`, '',
     ].join('\n'), { mode: 0o600 });
-    const payload = join(temporary, 'write');
-    const returned = join(temporary, 'read');
-    await writeFile(payload, marker, { mode: 0o600 });
     const args = [
       `//${config.host}/${config.share}`, '-A', authFile, '--use-kerberos=off',
       '--client-protection=encrypt', '--option=client min protocol=SMB3', '-t', '5',
     ];
     if (config.folder) args.push('-D', config.folder.replaceAll('/', '\\'));
-    const run = command => exec('smbclient', [...args, '-c', command], { timeout: 8000, maxBuffer: 32_768 });
+    const run = command => exec('smbclient', [...args, '-c', command], { env: { ...process.env, LC_ALL: 'C' }, timeout: 8000, maxBuffer: 512_000 });
+    return await operation(run, temporary);
+  } catch (error) {
+    const diagnostic = `${error.stdout ?? ''}\n${error.stderr ?? ''}`;
+    if (/NT_STATUS_(LOGON_FAILURE|WRONG_PASSWORD|ACCOUNT_DISABLED)/.test(diagnostic)) {
+      throw new Error('SMB sign-in failed. Check the username, password, and domain.');
+    }
+    if (/NT_STATUS_(ACCESS_DENIED|MEDIA_WRITE_PROTECTED)/.test(diagnostic)) {
+      throw new Error('SMB access denied. Check share and dataset permissions for this user.');
+    }
+    if (/NT_STATUS_(BAD_NETWORK_NAME|OBJECT_NAME_NOT_FOUND|OBJECT_PATH_NOT_FOUND)/.test(diagnostic)) {
+      throw new Error('The SMB share, subfolder, or test file could not be found.');
+    }
+    throw new Error('The encrypted SMB request failed. Check the server address, SMB 3 support, and read, write, and delete permissions.');
+  } finally {
+    await rm(temporary, { recursive: true, force: true });
+  }
+}
+
+async function testSmb(config, filename) {
+  return withSmb(config, async (run, temporary) => {
+    const payload = join(temporary, 'write');
+    const returned = join(temporary, 'read');
+    await writeFile(payload, marker, { mode: 0o600 });
     let failure;
     try {
       await run(`put ${payload} ${filename}`);
@@ -75,21 +95,51 @@ async function testSmb(config, filename) {
       failure ??= error;
     }
     if (failure) throw failure;
-  } catch (error) {
-    const diagnostic = `${error.stdout ?? ''}\n${error.stderr ?? ''}`;
-    if (/NT_STATUS_(LOGON_FAILURE|WRONG_PASSWORD|ACCOUNT_DISABLED)/.test(diagnostic)) {
-      throw new Error('SMB sign-in failed. Check the username, password, and domain.');
-    }
-    if (/NT_STATUS_(ACCESS_DENIED|MEDIA_WRITE_PROTECTED)/.test(diagnostic)) {
-      throw new Error('SMB access denied. Check share and dataset permissions for this user.');
-    }
-    if (/NT_STATUS_(BAD_NETWORK_NAME|OBJECT_NAME_NOT_FOUND|OBJECT_PATH_NOT_FOUND)/.test(diagnostic)) {
-      throw new Error('The SMB share, subfolder, or test file could not be found.');
-    }
-    throw new Error('The encrypted SMB test failed. Check the server address, SMB 3 support, and read, write, and delete permissions.');
-  } finally {
-    await rm(temporary, { recursive: true, force: true });
+  });
+}
+
+const recordingName = value => typeof value === 'string' &&
+  /^[a-zA-Z0-9][a-zA-Z0-9 _().-]{0,219}\.(?:ts|m2ts|mp4|mkv|webm)$/i.test(value);
+
+export async function listRecordings(config, directories) {
+  if (config.mode === 'smb') {
+    return withSmb(config, async run => {
+      const { stdout, stderr } = await run('ls');
+      if (/NT_STATUS_/.test(stderr)) throw new Error('SMB listing failed.');
+      return stdout.split('\n').flatMap(line => {
+        const match = /^\s+(.+?)\s+([A-Z]*)\s+(\d+)\s+(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)\s/.exec(line);
+        if (!match) return [];
+        const [, name, flags, size] = match;
+        return recordingName(name) && !/[DL]/.test(flags) ? [{ name, size: Number(size) }] : [];
+      });
+    });
   }
+  const directory = directories[config.mode];
+  const entries = await readdir(directory, { withFileTypes: true });
+  return Promise.all(entries.filter(entry => entry.isFile() && recordingName(entry.name)).map(async entry => {
+    try {
+      const file = await lstat(join(directory, entry.name));
+      return file.isFile() ? { name: entry.name, size: file.size } : null;
+    } catch (error) {
+      if (error.code !== 'ENOENT') throw error;
+      return null;
+    }
+  })).then(items => items.filter(Boolean));
+}
+
+export async function deleteRecording(config, directories, name) {
+  if (!recordingName(name)) throw new Error('Invalid recording filename.');
+  if (config.mode === 'smb') {
+    const files = await listRecordings(config, directories);
+    if (!files.some(file => file.name === name)) throw new Error('Recording not found.');
+    return withSmb(config, async run => {
+      const result = await run(`del "${name}"`);
+      if (/NT_STATUS_/.test(result.stdout + result.stderr)) throw new Error('SMB deletion failed.');
+    });
+  }
+  const path = join(directories[config.mode], name);
+  if (!(await lstat(path)).isFile()) throw new Error('Recording not found.');
+  await unlink(path);
 }
 
 export async function testStorage(config, directories) {

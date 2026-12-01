@@ -64,3 +64,13 @@ a:not(.button) { color: var(--accent); text-underline-offset: .25em; }
 .code { display: block; margin: .35rem 0 .75rem; color: var(--accent); font: 600 1rem ui-monospace, monospace; overflow-wrap: anywhere; }
 @media (max-width: 47rem) { .dashboard { grid-template-columns: 1fr; } }
 @media (max-width: 31rem) { .fields { grid-template-columns: 1fr; } }
+.nav { display: flex; flex-wrap: wrap; gap: .65rem; align-items: center; margin-bottom: 1rem; }
+.nav form { margin: 0 0 0 auto; }
+.nav > a { padding: .35rem .6rem; }
+.nav [aria-current] { background: #183245; border-radius: .55rem; text-decoration: none; }
+.recordings { list-style: none; padding: 0; margin: 1rem 0 0; }
+.recordings li { display: flex; align-items: center; justify-content: space-between; gap: .7rem; padding: .6rem 0; border-bottom: 1px solid var(--line); }
+.recordings li:last-child { border-bottom: 0; }
+.recordings strong { overflow-wrap: anywhere; }
+.recordings small { display: block; }
+.danger { background: #ffb2b9; color: #351019; }
