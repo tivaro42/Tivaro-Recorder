@@ -8,8 +8,9 @@ Tivaro Firebase Hosting site and account API. Capture and playback are pending.
 Paste [compose.yaml](compose.yaml) into a Dockhand stack on a Linux Docker
 host and deploy it. Open `http://<docker-host-ip>:8787` on your home network.
 The recorder discovers the private IPv4 address on the host's default-route
-interface. The first page asks you to create an admin password, then sign
-in as `admin`. Anyone who reaches the freshly deployed recorder from your
+interface. The first page asks you to choose an admin username and password of at least eight
+characters. Existing accounts keep their credentials. Change your username
+from the Admin account panel after signing in. Anyone who reaches the freshly deployed recorder from your
 home network can set its initial password, so open it promptly.
 
 This Compose file uses Linux host networking and needs port 8787 to be

@@ -49,43 +49,50 @@ function recorderFormOrigin(request) {
   return origin === `http://${address}:${port}` ||
     (address === '127.0.0.1' && origin === `http://localhost:${port}`);
 }
+const assets = new Map(await Promise.all([
+  ['/recorder.css', 'text/css; charset=utf-8'],
+  ['/tivaro.png', 'image/png'],
+].map(async ([path, type]) => [path, { type, data: await readFile(new URL(`./public${path}`, import.meta.url)) }])));
+const validUsername = value => typeof value === 'string' && /^[A-Za-z0-9_.-]{1,32}$/.test(value);
 const adminPath = join(stateDir, 'admin.json');
 const derive = promisify(scrypt);
 const formToken = randomBytes(32).toString('hex');
 let admin;
 try {
   const saved = JSON.parse(await readFile(adminPath, 'utf8'));
-  if (!/^[a-f0-9]{32}$/.test(saved.salt) || !/^[a-f0-9]{64}$/.test(saved.hash)) {
+  const username = saved.username ?? 'admin';
+  if (!validUsername(username) || !/^[a-f0-9]{32}$/.test(saved.salt) || !/^[a-f0-9]{64}$/.test(saved.hash)) {
     throw new Error('Invalid recorder admin settings.');
   }
-  admin = { salt: Buffer.from(saved.salt, 'hex'), hash: Buffer.from(saved.hash, 'hex') };
+  admin = { username, salt: Buffer.from(saved.salt, 'hex'), hash: Buffer.from(saved.hash, 'hex') };
 } catch (error) {
   if (error.code !== 'ENOENT') throw error;
   const legacyPassword = process.env.RECORDER_ADMIN_PASSWORD;
   if (legacyPassword) {
     const salt = randomBytes(16);
     const hash = scryptSync(legacyPassword, salt, 32);
-    await persistAdmin(salt, hash);
+    await persistAdmin('admin', salt, hash);
   }
 }
 let settingPassword = false;
 let pendingLogins = 0;
 
-async function persistAdmin(salt, hash) {
+async function persistAdmin(username, salt, hash) {
   const temporary = adminPath + '.tmp';
-  await writeFile(temporary, JSON.stringify({ salt: salt.toString('hex'), hash: hash.toString('hex') }), { mode: 0o600 });
+  await writeFile(temporary, JSON.stringify({ username, salt: salt.toString('hex'), hash: hash.toString('hex') }), { mode: 0o600 });
   await rename(temporary, adminPath);
-  admin = { salt, hash };
+  admin = { username, salt, hash };
 }
 
 async function authenticated(header) {
   const encoded = /^Basic ([A-Za-z0-9+/=]{1,800})$/i.exec(header ?? '')?.[1];
   if (!encoded || pendingLogins >= 2) return false;
   const credentials = Buffer.from(encoded, 'base64').toString('utf8');
-  if (!credentials.startsWith('admin:')) return false;
+  const separator = credentials.indexOf(':');
+  if (separator === -1 || credentials.slice(0, separator) !== admin.username) return false;
   pendingLogins++;
   try {
-    const hash = await derive(credentials.slice(6), admin.salt, 32);
+    const hash = await derive(credentials.slice(separator + 1), admin.salt, 32);
     return timingSafeEqual(hash, admin.hash);
   } finally {
     pendingLogins--;
@@ -107,19 +114,37 @@ async function formFields(request) {
   return fields.get('token') === formToken ? { fields } : { status: 403 };
 }
 
-function passwordPage(response, notice = '', status = 200) {
+function render(response, title, content, status = 200) {
   response.writeHead(status, { 'Content-Type': 'text/html; charset=utf-8' });
-  response.end(`<!doctype html><html lang="en"><meta charset="utf-8">
+  response.end(`<!doctype html><html lang="en"><head><meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    <title>Tivaro Home Recorder setup</title><main><h1>Create your recorder admin password</h1>
-    <p>Use at least 16 characters. Your username is admin.</p>
-    ${notice ? `<p role="status">${escapeHtml(notice)}</p>` : ''}
+    <title>${escapeHtml(title)} · Tivaro</title>
+    <link rel="icon" href="/tivaro.png"><link rel="stylesheet" href="/recorder.css"></head>
+    <body><main><header class="brand"><img src="/tivaro.png" alt="" width="56" height="56">
+    <div><strong>Tivaro</strong><span>Home Recorder</span></div></header>
+    ${content}</main></body></html>`);
+}
+
+function passwordPage(response, notice = '', status = 200, username = '') {
+  render(response, 'Recorder setup', `<section class="card setup">
+    <h1>Create your admin account</h1>
+    <p class="muted">Use this account to manage your home recorder.</p>
+    ${notice ? `<p class="notice" role="alert">${escapeHtml(notice)}</p>` : ''}
     <form method="post" action="/setup">
       <input type="hidden" name="token" value="${formToken}">
-      <p><label>Password <input name="password" type="password" autocomplete="new-password" minlength="16" maxlength="128" required></label></p>
-      <p><label>Confirm password <input name="confirmation" type="password" autocomplete="new-password" maxlength="128" required></label></p>
-      <button>Create password</button>
-    </form></main></html>`);
+      <label class="field">Username
+        <input name="username" value="${escapeHtml(username)}" autocomplete="username" maxlength="32" autocapitalize="none" spellcheck="false" required>
+        <small>Letters, numbers, periods, underscores and hyphens.</small>
+      </label>
+      <label class="field">Password
+        <input name="password" type="password" autocomplete="new-password" minlength="8" maxlength="128" required>
+        <small>At least 8 characters.</small>
+      </label>
+      <label class="field">Confirm password
+        <input name="confirmation" type="password" autocomplete="new-password" minlength="8" maxlength="128" required>
+      </label>
+      <button>Create admin account</button>
+    </form></section>`, status);
 }
 
 async function setupAdmin(request, response) {
@@ -146,13 +171,18 @@ async function setupAdmin(request, response) {
       response.writeHead(status).end();
       return;
     }
+    const username = fields.get('username')?.trim() ?? '';
+    if (!validUsername(username)) {
+      passwordPage(response, 'Enter a username of 1 to 32 supported characters.', 400);
+      return;
+    }
     const password = fields.get('password') ?? '';
-    if (password.length < 16 || password.length > 128 || password !== fields.get('confirmation')) {
-      passwordPage(response, 'Enter a matching password of 16 to 128 characters.', 400);
+    if (password.length < 8 || password.length > 128 || password !== fields.get('confirmation')) {
+      passwordPage(response, 'Enter a matching password of 8 to 128 characters.', 400, username);
       return;
     }
     const salt = randomBytes(16);
-    await persistAdmin(salt, await derive(password, salt, 32));
+    await persistAdmin(username, salt, await derive(password, salt, 32));
     response.writeHead(303, { Location: '/' }).end();
   } catch {
     if (!response.destroyed) passwordPage(response, 'Could not save the admin password. Check the recorder state volume.', 500);
@@ -255,44 +285,79 @@ function storageForm(config, notice) {
   const selected = mode => config?.mode === mode ? ' checked' : '';
   const value = field => escapeHtml(config?.[field] ?? '');
   return `<h2>Recording storage</h2>
-    ${notice ? `<p role="status">${escapeHtml(notice)}</p>` : ''}
-    <p>Saved destination: ${storage ? escapeHtml({ local: 'Docker volume', host: 'Host directory', smb: `//${storage.host}/${storage.share}${storage.folder ? '/' + storage.folder : ''}` }[storage.mode]) : 'None'}</p>
+    ${notice ? `<p class="notice" role="status">${escapeHtml(notice)}</p>` : ''}
+    <p class="muted">Saved destination: ${storage ? escapeHtml({ local: 'Docker volume', host: 'Host directory', smb: `//${storage.host}/${storage.share}${storage.folder ? '/' + storage.folder : ''}` }[storage.mode]) : 'None'}</p>
     <form method="post" action="/storage">
       <input type="hidden" name="token" value="${formToken}">
-      <fieldset><legend>Destination</legend>
-        <label><input type="radio" name="mode" value="local"${selected('local')}> Docker volume</label><br>
-        <label><input type="radio" name="mode" value="host"${selected('host')}> Host directory mounted at /recordings</label><br>
-        <label><input type="radio" name="mode" value="smb"${selected('smb')}> SMB share</label>
-      </fieldset>
-      <fieldset><legend>SMB settings</legend>
-        <p><label>Server <input name="host" maxlength="253" value="${value('host')}"></label></p>
-        <p><label>Share <input name="share" maxlength="128" value="${value('share')}"></label></p>
-        <p><label>Subfolder (optional) <input name="folder" maxlength="512" value="${value('folder')}"></label></p>
-        <p><label>Domain (optional) <input name="domain" maxlength="512" value="${value('domain')}"></label></p>
-        <p><label>SMB username <input name="username" maxlength="512" value="${value('username')}"></label></p>
-        <p><label>SMB password <input name="password" type="password" maxlength="512" autocomplete="off"></label></p>
-      </fieldset>
-      <button name="action" value="test">Test</button>
+      <fieldset><legend>Destination</legend><div class="choices">
+        <label class="choice"><input type="radio" name="mode" value="local"${selected('local')}> Docker volume</label>
+        <label class="choice"><input type="radio" name="mode" value="host"${selected('host')}> Host directory mounted at /recordings</label>
+        <label class="choice"><input type="radio" name="mode" value="smb"${selected('smb')}> SMB share</label>
+      </div></fieldset>
+      <fieldset class="smb"><legend>SMB settings</legend><div class="fields">
+        <label class="field">Server <input name="host" maxlength="253" value="${value('host')}"></label>
+        <label class="field">Share <input name="share" maxlength="128" value="${value('share')}"></label>
+        <label class="field">Subfolder (optional) <input name="folder" maxlength="512" value="${value('folder')}"></label>
+        <label class="field">Domain (optional) <input name="domain" maxlength="512" value="${value('domain')}"></label>
+        <label class="field">SMB username <input name="username" maxlength="512" value="${value('username')}"></label>
+        <label class="field">SMB password <input name="password" type="password" maxlength="512" autocomplete="off"></label>
+      </div></fieldset>
+      <div class="actions"><button class="secondary" name="action" value="test">Test</button>
       <button name="action" value="save">Test and save</button>
-      ${storage ? '<button name="action" value="retest">Test saved destination</button>' : ''}
-    </form>`;
+      ${storage ? '<button class="secondary" name="action" value="retest">Test saved destination</button>' : ''}
+      </div></form>`;
 }
 
 function page(response, config, notice, codeStatus = 200) {
   const code = !identity.recorderId && expiresAtMs > Date.now() ? identity.code : null;
-  const pairing = code ? `<p>Pairing code <strong>${code.match(/.{4}/g).join('-')}</strong></p>
-    <p><a href="${origin}/#recorder=${code}">Open Tivaro sign-in</a></p>` : '';
-  response.writeHead(codeStatus, { 'Content-Type': 'text/html; charset=utf-8' });
-  response.end(`<!doctype html><html lang="en"><meta charset="utf-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1">
-    <title>Tivaro Home Recorder</title><main><h1>${escapeHtml(name)}</h1>
-    <p>${escapeHtml(status)}</p>${pairing}<p><a href="/">Refresh status</a></p>
-    ${storageForm(config, notice)}</main></html>`);
+  const pairing = code ? `<p class="muted">Pairing code</p><strong class="code">${code.match(/.{4}/g).join('-')}</strong>
+    <a class="button" href="${origin}/#recorder=${code}">Open Tivaro sign-in</a>` : '';
+  render(response, name, `<h1>${escapeHtml(name)}</h1>
+    <div class="dashboard"><aside class="sidebar"><section class="card">
+      <h2>Tivaro connection</h2>
+      <p class="muted">${escapeHtml(status)}</p>${pairing}
+      <p><a href="/">Refresh status</a></p></section>
+      <section class="card"><h2>Admin account</h2>
+        <form method="post" action="/account">
+          <input type="hidden" name="token" value="${formToken}">
+          <label class="field">Username <input name="username" value="${escapeHtml(admin.username)}"
+            autocomplete="username" maxlength="32" autocapitalize="none" spellcheck="false" required></label>
+          <button class="secondary">Save username</button>
+        </form>
+      </section></aside>
+      <section class="card">${storageForm(config, notice)}</section></div>`, codeStatus);
+}
+
+let accountBusy = false;
+async function changeUsername(request, response) {
+  if (accountBusy) {
+    response.writeHead(409).end('An account update is already running.');
+    return;
+  }
+  accountBusy = true;
+  try {
+    const { fields, status } = await formFields(request);
+    if (!fields) {
+      response.writeHead(status).end();
+      return;
+    }
+    const username = fields.get('username')?.trim();
+    if (!validUsername(username)) {
+      page(response, storage ?? { mode: 'local' }, 'Enter a username of 1 to 32 supported characters.', 400);
+      return;
+    }
+    if (username !== admin.username) await persistAdmin(username, admin.salt, admin.hash);
+    response.writeHead(303, { Location: '/' }).end();
+  } catch {
+    if (!response.destroyed) page(response, storage ?? { mode: 'local' }, 'Could not save the username.', 500);
+  } finally {
+    accountBusy = false;
+  }
 }
 
 async function handleRequest(request, response) {
   response.setHeader('Cache-Control', 'no-store');
-  response.setHeader('Content-Security-Policy', "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'");
+  response.setHeader('Content-Security-Policy', "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; style-src 'self'; img-src 'self'");
   response.setHeader('Referrer-Policy', 'same-origin');
   response.setHeader('X-Content-Type-Options', 'nosniff');
   if (automaticLan) {
@@ -301,6 +366,12 @@ async function handleRequest(request, response) {
       response.writeHead(403).end('The recorder page is available from the private network.');
       return;
     }
+  }
+  const asset = request.method === 'GET' && assets.get(request.url);
+  if (asset) {
+    response.writeHead(200, { 'Content-Type': asset.type });
+    response.end(asset.data);
+    return;
   }
   if (!admin) {
     await setupAdmin(request, response);
@@ -314,12 +385,16 @@ async function handleRequest(request, response) {
     page(response, storage ?? { mode: 'local' }, request.url === '/?saved' ? 'Storage tested and saved.' : '');
     return;
   }
-  if (request.method !== 'POST' || request.url !== '/storage') {
+  if (request.method !== 'POST' || !['/storage', '/account'].includes(request.url)) {
     response.writeHead(404).end();
     return;
   }
   if (!recorderFormOrigin(request)) {
     response.writeHead(403).end('Open the recorder by its Docker host IP address to save changes.');
+    return;
+  }
+  if (request.url === '/account') {
+    await changeUsername(request, response);
     return;
   }
   if (storageBusy) {
