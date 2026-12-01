@@ -1,21 +1,20 @@
 import { setTimeout as delay } from 'node:timers/promises';
+import { publicDeliveryRequest } from './delivery.mjs';
 
 const redirectCodes = new Set([301, 302, 303, 307, 308]);
 
 export class StreamError extends Error {
-  constructor(reason, blockedOrigin) {
+  constructor(reason) {
     super(reason);
     this.reason = reason;
-    this.blockedOrigin = blockedOrigin;
   }
 }
 
-function approvedUrl(value, base, allowedOrigins) {
+function deliveryUrl(value, base) {
   const url = new URL(value, base);
   if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) {
     throw new StreamError('provider-redirect');
   }
-  if (!allowedOrigins.has(url.origin)) throw new StreamError('provider-redirect', url.origin);
   return url;
 }
 
@@ -25,12 +24,14 @@ export async function requestStream(url, signal, allowedOrigins = new Set([url.o
     const timer = setTimeout(() => headers.abort(), 15_000);
     let response;
     try {
-      response = await fetch(url, {
-        signal: AbortSignal.any([signal, headers.signal]), redirect: 'manual',
-        cache: 'no-store', headers: { 'User-Agent': 'TivaroAndroid/1.0' },
-      });
+      const combinedSignal = AbortSignal.any([signal, headers.signal]);
+      const requestHeaders = { 'User-Agent': 'TivaroAndroid/1.0', 'Accept-Encoding': 'identity' };
+      response = allowedOrigins.has(url.origin)
+        ? await fetch(url, { signal: combinedSignal, redirect: 'manual', cache: 'no-store', headers: requestHeaders })
+        : await publicDeliveryRequest(url, combinedSignal, requestHeaders);
     } catch (error) {
       if (signal.aborted) throw error;
+      if (error.code === 'DELIVERY_PRIVATE_ADDRESS') throw new StreamError('provider-private-redirect');
       throw new StreamError(headers.signal.aborted ? 'provider-timeout' : 'provider-unavailable');
     } finally {
       clearTimeout(timer);
@@ -39,7 +40,7 @@ export async function requestStream(url, signal, allowedOrigins = new Set([url.o
     const location = response.headers.get('location');
     await response.body?.cancel();
     if (!location) break;
-    url = approvedUrl(location, url, allowedOrigins);
+    url = deliveryUrl(location, url);
   }
   throw new StreamError('provider-redirect');
 }
@@ -119,7 +120,7 @@ async function* hlsStream(initial, signal, allowedOrigins) {
     if (playlist.variants.length) {
       if (mediaUrl) throw new StreamError('unsupported-stream');
       const best = playlist.variants.sort((a, b) => b.bandwidth - a.bandwidth)[0];
-      mediaUrl = approvedUrl(best.uri, current.url, allowedOrigins);
+      mediaUrl = deliveryUrl(best.uri, current.url);
       current = await requestStream(mediaUrl, signal, allowedOrigins);
       continue;
     }
@@ -129,7 +130,7 @@ async function* hlsStream(initial, signal, allowedOrigins) {
       ? (playlist.end ? 0 : Math.max(0, playlist.segments.length - 1))
       : Math.max(0, nextSequence - playlist.sequence);
     for (let i = first; i < playlist.segments.length; i++) {
-      const segment = await requestStream(approvedUrl(playlist.segments[i], mediaUrl, allowedOrigins), signal, allowedOrigins);
+      const segment = await requestStream(deliveryUrl(playlist.segments[i], mediaUrl), signal, allowedOrigins);
       checkResponse(segment.response);
       yield* transportStream(segment.response.body);
       nextSequence = playlist.sequence + i + 1;
@@ -162,7 +163,7 @@ export async function* xtreamStream(hls, ts, signal, approvedOrigins) {
     yield* transportStream(result.response.body);
   } catch (error) {
     if (signal.aborted) throw error;
-    if (hlsError instanceof StreamError && (hlsError.blockedOrigin ||
+    if (hlsError instanceof StreamError && (hlsError.reason === 'provider-private-redirect' ||
         (error.reason === 'provider-not-found' && hlsError.reason !== 'provider-not-found'))) throw hlsError;
     throw error;
   }

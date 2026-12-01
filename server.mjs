@@ -282,24 +282,10 @@ function sourcesForRecorder() {
   return approvedSources?.map(source => {
     const override = Object.hasOwn(playlistOverrides, source.id) ? playlistOverrides[source.id] : null;
     if (!override || source.playlist.type !== 'XTREAM') return source;
-    const { name, serverUrl, username, password, deliveryOrigins } = override;
+    const { name, serverUrl, username, password } = override;
     const provider = serverUrl ? { name, serverUrl, username, password, preferredServerSlot: 'PRIMARY' } : {};
-    return { ...source, playlist: { ...source.playlist, ...provider, deliveryOrigins: deliveryOrigins ?? [] } };
+    return { ...source, playlist: { ...source.playlist, ...provider } };
   });
-}
-
-function deliveryOriginsFrom(text) {
-  if (text.length > 2048) throw new Error('Too many delivery addresses.');
-  const origins = [...new Set(text.split(/\s+/).filter(Boolean).map(value => {
-    const url = new URL(value);
-    if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password ||
-        url.pathname !== '/' || url.search || url.hash || url.hostname.includes('*')) {
-      throw new Error('Use only the delivery origin, including http:// or https:// and any port.');
-    }
-    return url.origin;
-  }))];
-  if (origins.length > 10) throw new Error('Use at most 10 delivery addresses per playlist.');
-  return origins;
 }
 
 async function savePlaylistOverride(sourceId, override) {
@@ -326,10 +312,6 @@ function playlistsPage(response, notice = '', statusCode = 200) {
           <label class="field">Username <input name="username" maxlength="512" value="${escapeHtml(playlist.username)}" required></label>
           <label class="field">Password <input name="password" type="password" maxlength="512" placeholder="Leave blank to keep saved password"></label>
         </div>
-        <label class="field">Approved delivery addresses
-          <textarea name="delivery" rows="2" maxlength="2048" placeholder="https://cdn.example">${escapeHtml((playlist.deliveryOrigins ?? []).join('\n'))}</textarea>
-          <small>Enter one provider or CDN origin per line.</small>
-        </label>
         <div class="actions"><button name="action" value="save">Save playlist</button>
           <button class="secondary" name="action" value="count">Check live channels</button></div>
       </form></section>`;
@@ -356,15 +338,6 @@ async function updatePlaylist(request, response) {
       channelCounts.set(source.id, await liveChannelCount(source.playlist));
       return playlistsPage(response, 'Live channel count updated.');
     }
-    if (action === 'approve-delivery') {
-      const job = captureJobs().find(item => item.id === fields.get('job') &&
-        item.sourceId === source.id && item.reason === 'provider-redirect' && item.blockedOrigin);
-      if (!job) return playlistsPage(response, 'This blocked delivery request is no longer available.', 404);
-      const deliveryOrigins = deliveryOriginsFrom([...(source.playlist.deliveryOrigins ?? []), job.blockedOrigin].join('\n'));
-      const previous = Object.hasOwn(playlistOverrides, source.id) ? playlistOverrides[source.id] : {};
-      await savePlaylistOverride(source.id, { ...previous, deliveryOrigins });
-      return playlistsPage(response, 'Delivery address approved. Start a new recording to retry.');
-    }
     if (action !== 'save') return playlistsPage(response, 'Unknown playlist action.', 400);
     const name = fields.get('name')?.trim();
     const serverUrl = fields.get('server')?.trim();
@@ -373,13 +346,7 @@ async function updatePlaylist(request, response) {
     if (!name || name.length > 256 || !username || username.length > 512 || !password || password.length > 512 ||
         !serverUrl || serverUrl.length > 2048) return playlistsPage(response, 'Enter valid provider details.', 400);
     const normalized = xtreamBase({ type: 'XTREAM', serverUrl, preferredServerSlot: 'PRIMARY' });
-    let deliveryOrigins;
-    try {
-      deliveryOrigins = deliveryOriginsFrom(fields.get('delivery') ?? '');
-    } catch {
-      return playlistsPage(response, 'Enter up to 10 delivery origins such as https://cdn.example, without paths or credentials.', 400);
-    }
-    await savePlaylistOverride(source.id, { name, serverUrl: normalized.href, username, password, deliveryOrigins });
+    await savePlaylistOverride(source.id, { name, serverUrl: normalized.href, username, password });
     channelCounts.delete(source.id);
     return playlistsPage(response, 'Playlist saved. Check live channels to refresh its count.');
   } catch {
@@ -503,28 +470,19 @@ function captureStatus() {
     'provider-timeout': 'The provider did not respond to the stream request in time.',
     'provider-limit': 'The provider returned a connection limit or rate-limit response.',
     'provider-not-found': 'The provider could not find the requested channel (HTTP 404).',
-    'provider-redirect': 'The provider redirected to a host that is not in the approved playlist servers.',
+    'provider-private-redirect': 'The provider redirected to a private or reserved address outside the configured playlist servers.',
+    'provider-redirect': 'The provider returned an invalid redirect or too many redirects.',
     'unsupported-stream': 'The provider returned an unsupported format. The recorder supports direct MPEG-TS and unencrypted HLS with MPEG-TS segments.',
     'storage-write-failed': 'The recording could not be saved to the configured destination.',
     interrupted: 'The recorder restarted before the recording finished.',
   };
   const jobs = captureJobs();
   if (!jobs.length) return '<p class="muted">No jobs received yet.</p>';
-  return `<ul class="recordings">${jobs.map(job => {
-    const address = job.blockedOrigin;
-    const needsApproval = address && sourcesForRecorder()?.some(source => source.id === job.sourceId &&
-      !(source.playlist.deliveryOrigins ?? []).includes(address));
-    return `<li><div><strong>${escapeHtml(job.title)}</strong>
-      <small>${escapeHtml(reasons[job.reason] ?? new Date(job.startMs).toLocaleString())}</small>
-      ${address ? `<small>${escapeHtml(address)}</small>` : ''}
-      ${needsApproval ? `<form method="post" action="/playlists">
-        <input type="hidden" name="token" value="${formToken}">
-        <input type="hidden" name="source" value="${escapeHtml(job.sourceId)}">
-        <input type="hidden" name="job" value="${escapeHtml(job.id)}">
-        <button class="secondary" name="action" value="approve-delivery">Approve delivery address</button>
-      </form>` : ''}</div>
-      <span>${escapeHtml(job.status.charAt(0).toUpperCase() + job.status.slice(1))}</span></li>`;
-  }).join('')}</ul>`;
+  return `<ul class="recordings">${jobs.map(job => `<li><div>
+    <strong>${escapeHtml(job.title)}</strong>
+    <small>${escapeHtml(reasons[job.reason] ?? new Date(job.startMs).toLocaleString())}</small></div>
+    <span>${escapeHtml(job.status.charAt(0).toUpperCase() + job.status.slice(1))}</span>
+    </li>`).join('')}</ul>`;
 }
 
 async function recordingsPage(response, notice = '', confirmName = '') {

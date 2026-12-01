@@ -70,10 +70,8 @@ Firebase changes. After pairing an approved Xtream source and saving storage,
 choose **Record on Home Recorder** from a live or future programme in the guide.
 The recorder captures one Xtream stream at a time and reports status to
 Firebase. It supports unencrypted HLS with MPEG-TS segments and direct MPEG-TS.
-Redirects and HLS segments must use approved playlist server origins. When a
-job reports a blocked delivery address, approve the exact origin in the
-recording job or add it under **Playlists**, then start a new recording.
-Approve only addresses belonging to the playlist provider or its CDN. SMB
+The recorder follows public CDN destinations automatically. Private delivery
+addresses are allowed when configured as playlist servers. SMB
 recordings spool to the Docker state volume and transfer after capture.
 
 Local discovery, account-free recording, streamed playback and resume sync

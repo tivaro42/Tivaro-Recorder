@@ -154,7 +154,7 @@ export async function startCaptureWorker({ stateDir, directories, getStorage, ge
       const playlist = source.playlist;
       const hls = xtreamUrl(playlist, job.channelId, 'm3u8');
       const ts = xtreamUrl(playlist, job.channelId, 'ts');
-      const approvedOrigins = new Set([hls.origin, ...(playlist.deliveryOrigins ?? [])]);
+      const approvedOrigins = new Set([hls.origin]);
       for (const address of [playlist.serverUrl, playlist.backupUrl1, playlist.backupUrl2, playlist.backupUrl3]) {
         try {
           const url = new URL(address);
@@ -182,9 +182,7 @@ export async function startCaptureWorker({ stateDir, directories, getStorage, ge
       await commitCapture(dest, directories, output, `Tivaro ${title || 'Recording'} ${job.id}.ts`);
       await update({ ...job, status: completed ? 'completed' : 'partial' });
     } catch (error) {
-      const failed = { ...job, status: 'failed', reason: error instanceof StreamError ? error.reason : reason };
-      if (error instanceof StreamError && error.blockedOrigin) failed.blockedOrigin = error.blockedOrigin;
-      await update(failed);
+      await update({ ...job, status: 'failed', reason: error instanceof StreamError ? error.reason : reason });
     } finally {
       await unlink(output).catch(() => {});
     }
