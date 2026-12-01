@@ -19,9 +19,9 @@ ssh -L 8787:127.0.0.1:8787 user@docker-host
 
 For a headless Docker host, set `RECORDER_BIND` to that host's LAN IPv4
 address in the Dockhand stack and redeploy. Open `http://<host-ip>:8787` from a
-device on the same trusted network. On first run, copy the one-time setup code
-from the recorder container logs into the password form. The code expires after
-30 minutes. Restart the container to get a fresh code if needed.
+device on the same trusted network and create the admin password in the web
+page. Anyone on that network who reaches the recorder first can set the initial
+password, so open the page as soon as the stack starts.
 
 For encrypted browser access, use a trusted HTTPS reverse proxy, set
 `RECORDER_HOST` to its browser hostname and port, and forward that Host header.
