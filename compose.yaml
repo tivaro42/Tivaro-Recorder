@@ -6,17 +6,17 @@ services:
     ports:
       - "${RECORDER_BIND:-127.0.0.1}:8787:8787"
     environment:
+      RECORDER_ADMIN_PASSWORD: "${RECORDER_ADMIN_PASSWORD:?Set a recorder admin password of at least 16 characters}"
       RECORDER_NAME: "${RECORDER_NAME:-Home Recorder}"
       RECORDER_HOST: "${RECORDER_HOST:-localhost:8787}"
+    tmpfs:
+      - /tmp:size=16m,mode=1777
     volumes:
       - recorder-state:/state
-      - type: bind
-        source: "${RECORDINGS_DIR:?Set RECORDINGS_DIR to a directory on your recording disk}"
-        target: /recordings
-        bind:
-          create_host_path: false
+      - recordings-data:/local-recordings
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]
     read_only: true
 volumes:
   recorder-state:
+  recordings-data:

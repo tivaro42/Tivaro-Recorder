@@ -1,57 +1,70 @@
 # Tivaro Home Recorder setup
 
-This build supports browser pairing and storage permission checks. It requires the
-updated Tivaro Firebase Hosting site and account API. It does not capture or play
-recordings yet.
+The recorder provides Tivaro browser pairing and storage setup. It requires the
+Tivaro Firebase Hosting site and account API. Capture and playback are pending.
 
-1. Mount your TrueNAS SMB or NFS share on the Docker host, or choose an existing
-   local directory. Give the container's UID 1000 write and traverse permissions
-   on that directory. Set `RECORDINGS_DIR` to its absolute host path.
-2. From this directory, run
-   `RECORDINGS_DIR=/path/to/recordings docker compose up -d`.
-3. On the Docker host, open http://localhost:8787. From another computer you can
-   forward the port with `ssh -L 8787:127.0.0.1:8787 user@docker-host` and open
-   the same address in your browser.
-4. Click **Open Tivaro sign-in**, or visit https://tivaro-ce352.web.app, sign in
-   with Google, and enter the displayed code under **Home Recorder**.
-5. Select a profile, check the code, and approve the live IPTV sources the
-   recorder may fetch. Return to the setup page to check connection and storage.
-   The storage check verifies directory permissions. It does not verify that the
-   expected NAS filesystem is mounted.
+## Deploy in Dockhand
 
-The setup port binds to loopback by default. To open it directly on a trusted
-home network, set `RECORDER_BIND` to the Docker host's LAN address and
-`RECORDER_HOST` to the exact hostname or IP and port you open in the browser.
-The page uses HTTP and displays an active pairing code. Keep the port off the
-public internet and use the SSH forwarding option on networks you do not trust.
+Paste [compose.yaml](compose.yaml) into a new stack on the Docker host. Add a
+stack secret named `RECORDER_ADMIN_PASSWORD` with a unique password of at least
+16 characters. Deploy the stack. The default configuration binds port 8787 to
+the Docker host's loopback interface and provides a Docker volume for storage.
 
-The Docker state volume stores the recorder credential. Keep this volume across
-container restarts and restrict access to it. To disconnect a recorder, sign in
-on the Tivaro website and choose **Home Recorder → Manage paired recorder** for
-the relevant profile, then select **Revoke recorder access**.
+Open http://localhost:8787 on the Docker host and sign in as `admin` with the
+stack password. To open it from another computer, forward the port over SSH:
 
-## Deploy from Dockhand
+```sh
+ssh -L 8787:127.0.0.1:8787 user@docker-host
+```
 
-Paste the contents of `compose.yaml` into a new Dockhand stack on the Docker
-host that has your recordings directory. Set these stack environment variables
-using your actual mount path and Docker host LAN IP:
+Then open http://localhost:8787 in that computer's browser. For access from a
+phone, use a trusted HTTPS reverse proxy on your home network. Set
+`RECORDER_HOST` to the exact browser hostname and port and configure the proxy
+to forward that Host header. Keep the setup port off the public internet.
+Use the SSH tunnel or HTTPS proxy when entering passwords remotely.
 
-| Variable | Example value |
-| --- | --- |
-| `RECORDINGS_DIR` | `/mnt/truenas/recordings` |
-| `RECORDER_BIND` | `192.168.1.50` |
-| `RECORDER_HOST` | `192.168.1.50:8787` |
+## Pair and choose storage
 
-Deploy the stack, then open `http://192.168.1.50:8787` from your home network.
-The stack pulls the prebuilt image from GitHub Container Registry.
+1. Click **Open Tivaro sign-in**. Select a profile, check the code, and approve
+   the live IPTV sources the recorder may fetch.
+2. Return to the recorder and click **Refresh status** to verify it is connected.
+3. Choose a destination under **Recording storage**:
+   - **SMB share** connects directly to a TrueNAS share over encrypted SMB 3.
+     Enter the NAS hostname or IPv4 address, share name, optional existing
+     subfolder, and an SMB account with read, write, and delete permissions.
+     The Docker host does not need to mount the share.
+   - **Docker volume** uses the volume created by the stack.
+   - **Host directory** uses a directory mounted at `/recordings` inside the
+     container. To enable this option, add a volume entry under
+     `services.recorder.volumes` and substitute your existing host directory:
+
+     ```yaml
+     - type: bind
+       source: /mnt/truenas/recordings
+       target: /recordings
+       bind:
+         create_host_path: false
+     ```
+
+     Give UID 1000 read, write, and traverse access. If upgrading an existing
+     stack with a bind mount, retain that mount when applying the new YAML.
+4. Click **Test and save**. The recorder saves the destination after it has
+   created, read, and deleted a test file. Use **Test saved destination** to
+   recheck it without reentering the SMB password.
+
+Keep the Docker state volume across upgrades. It stores the Tivaro recorder
+credential and the SMB settings, including the password in a file readable by
+the recorder user. Restrict Docker host and backup access to that volume.
+Revoke Tivaro access from **Home Recorder → Manage paired recorder** on the
+Tivaro website.
 
 ## Image publishing
 
 The **Publish recorder image** workflow publishes AMD64 and ARM64 images to
-`ghcr.io/tivaro42/tivaro-recorder`. The package owner must set the package
-visibility to Public in GitHub Packages for anonymous pulls. GitHub manages
-repository visibility and package visibility separately.
+`ghcr.io/tivaro42/tivaro-recorder`. Set the package visibility to Public in
+GitHub Packages for anonymous pulls. GitHub manages repository visibility and
+package visibility separately.
 
-For local development, build the checkout with
-`docker build -t ghcr.io/tivaro42/tivaro-recorder:latest .` and start Compose
-with `docker compose up -d --pull never` after setting `RECORDINGS_DIR`.
+For local development, build with
+`docker build -t ghcr.io/tivaro42/tivaro-recorder:latest .` and start with
+`docker compose up -d --pull never` after setting `RECORDER_ADMIN_PASSWORD`.

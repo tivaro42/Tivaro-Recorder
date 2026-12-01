@@ -1,0 +1,109 @@
+import { execFile } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
+import { mkdtemp, open, readFile, rename, rm, unlink, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { promisify } from 'node:util';
+
+const exec = promisify(execFile);
+const marker = 'Tivaro storage test\n';
+
+export function storageConfig(fields) {
+  const mode = fields.get('mode');
+  if (mode === 'local' || mode === 'host') return { mode };
+  if (mode !== 'smb') throw new Error('Choose a storage destination.');
+
+  const host = fields.get('host')?.trim() ?? '';
+  const share = fields.get('share')?.trim() ?? '';
+  const folder = fields.get('folder')?.trim().replaceAll('\\', '/') ?? '';
+  const username = fields.get('username')?.trim() ?? '';
+  const password = fields.get('password') ?? '';
+  const domain = fields.get('domain')?.trim() ?? '';
+  const segment = /^[a-zA-Z0-9 _.$()@-]{1,128}$/;
+  if (!/^[a-zA-Z0-9][a-zA-Z0-9.-]{0,252}$/.test(host) || !segment.test(share) ||
+      folder.length > 512 || (folder && !folder.split('/').every(part => segment.test(part) && !['.', '..'].includes(part)))) {
+    throw new Error('Enter an SMB hostname or IPv4 address, share name, and an existing subfolder if needed.');
+  }
+  const safeCredential = value => value.length <= 512 && !/[\x00-\x1f\x7f]/.test(value);
+  if (!username || !password || ![username, password, domain].every(safeCredential)) {
+    throw new Error('Enter a valid SMB username and password.');
+  }
+  return { mode, host, share, folder, username, password, domain };
+}
+
+async function testDirectory(directory, filename) {
+  const path = join(directory, filename);
+  const file = await open(path, 'wx', 0o600);
+  try {
+    try {
+      await file.writeFile(marker);
+    } finally {
+      await file.close();
+    }
+    if (await readFile(path, 'utf8') !== marker) throw new Error('Readback failed');
+  } finally {
+    await unlink(path);
+  }
+}
+
+async function testSmb(config, filename) {
+  const temporary = await mkdtemp('/tmp/tivaro-smb-');
+  const authFile = join(temporary, 'auth');
+  try {
+    await writeFile(authFile, [
+      `username = ${config.username}`, `password = ${config.password}`, `domain = ${config.domain}`, '',
+    ].join('\n'), { mode: 0o600 });
+    const payload = join(temporary, 'write');
+    const returned = join(temporary, 'read');
+    await writeFile(payload, marker, { mode: 0o600 });
+    const args = [
+      `//${config.host}/${config.share}`, '-A', authFile, '--use-kerberos=off',
+      '--client-protection=encrypt', '--option=client min protocol=SMB3', '-t', '5',
+    ];
+    if (config.folder) args.push('-D', config.folder.replaceAll('/', '\\'));
+    const run = command => exec('smbclient', [...args, '-c', command], { timeout: 8000, maxBuffer: 32_768 });
+    let failure;
+    try {
+      await run(`put ${payload} ${filename}`);
+      await run(`get ${filename} ${returned}`);
+      if (await readFile(returned, 'utf8') !== marker) throw new Error('Readback failed');
+    } catch (error) {
+      failure = error;
+    }
+    try {
+      await run(`del ${filename}`);
+    } catch (error) {
+      failure ??= error;
+    }
+    if (failure) throw failure;
+  } catch (error) {
+    const diagnostic = `${error.stdout ?? ''}\n${error.stderr ?? ''}`;
+    if (/NT_STATUS_(LOGON_FAILURE|WRONG_PASSWORD|ACCOUNT_DISABLED)/.test(diagnostic)) {
+      throw new Error('SMB sign-in failed. Check the username, password, and domain.');
+    }
+    if (/NT_STATUS_(ACCESS_DENIED|MEDIA_WRITE_PROTECTED)/.test(diagnostic)) {
+      throw new Error('SMB access denied. Check share and dataset permissions for this user.');
+    }
+    if (/NT_STATUS_(BAD_NETWORK_NAME|OBJECT_NAME_NOT_FOUND|OBJECT_PATH_NOT_FOUND)/.test(diagnostic)) {
+      throw new Error('The SMB share, subfolder, or test file could not be found.');
+    }
+    throw new Error('The encrypted SMB test failed. Check the server address, SMB 3 support, and read, write, and delete permissions.');
+  } finally {
+    await rm(temporary, { recursive: true, force: true });
+  }
+}
+
+export async function testStorage(config, directories) {
+  const filename = `tivaro-test-${randomBytes(16).toString('hex')}.tmp`;
+  if (config.mode === 'smb') return testSmb(config, filename);
+  try {
+    await testDirectory(directories[config.mode], filename);
+  } catch {
+    throw new Error('Cannot create, read, and delete a file in this directory. Check that it exists and UID 1000 has access.');
+  }
+}
+
+export async function saveStorage(path, config) {
+  const temporary = path + '.tmp';
+  await writeFile(temporary, JSON.stringify(config), { mode: 0o600 });
+  await rename(temporary, path);
+}
