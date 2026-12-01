@@ -3,17 +3,19 @@ import { setTimeout as delay } from 'node:timers/promises';
 const redirectCodes = new Set([301, 302, 303, 307, 308]);
 
 export class StreamError extends Error {
-  constructor(reason) {
+  constructor(reason, blockedOrigin) {
     super(reason);
     this.reason = reason;
+    this.blockedOrigin = blockedOrigin;
   }
 }
 
 function approvedUrl(value, base, allowedOrigins) {
   const url = new URL(value, base);
-  if (!allowedOrigins.has(url.origin) || url.username || url.password) {
+  if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) {
     throw new StreamError('provider-redirect');
   }
+  if (!allowedOrigins.has(url.origin)) throw new StreamError('provider-redirect', url.origin);
   return url;
 }
 
@@ -160,8 +162,8 @@ export async function* xtreamStream(hls, ts, signal, approvedOrigins) {
     yield* transportStream(result.response.body);
   } catch (error) {
     if (signal.aborted) throw error;
-    if (error.reason === 'provider-not-found' && hlsError instanceof StreamError &&
-        hlsError.reason !== 'provider-not-found') throw hlsError;
+    if (hlsError instanceof StreamError && (hlsError.blockedOrigin ||
+        (error.reason === 'provider-not-found' && hlsError.reason !== 'provider-not-found'))) throw hlsError;
     throw error;
   }
 }
