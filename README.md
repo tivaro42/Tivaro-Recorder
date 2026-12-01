@@ -68,8 +68,9 @@ to the approved Xtream source; use Check live channels to query the provider.
 The Google-account recording preview requires the matching Tivaro Android and
 Firebase changes. After pairing an approved Xtream source and saving storage,
 choose **Record on Home Recorder** from a live or future programme in the guide.
-The recorder captures one direct MPEG-TS stream at a time and reports status to
-Firebase. The provider must serve MPEG-TS directly without redirecting. SMB
+The recorder captures one Xtream stream at a time and reports status to
+Firebase. It supports unencrypted HLS with MPEG-TS segments and direct MPEG-TS.
+Redirects and HLS segments must use approved playlist server origins. SMB
 recordings spool to the Docker state volume and transfer after capture.
 
 Local discovery, account-free recording, streamed playback and resume sync

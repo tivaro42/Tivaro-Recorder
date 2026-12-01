@@ -462,7 +462,12 @@ function captureStatus() {
   const reasons = {
     'storage-unconfigured': 'Save a recording destination in Settings.',
     'provider-unavailable': 'The approved provider did not deliver a stream.',
-    'unsupported-stream': 'The provider response was not a direct MPEG-TS stream.',
+    'provider-denied': 'The provider denied stream access (HTTP 401 or 403). Check the IPTV login and connection allowance.',
+    'provider-timeout': 'The provider did not respond to the stream request in time.',
+    'provider-limit': 'The provider returned a connection limit or rate-limit response.',
+    'provider-not-found': 'The provider could not find the requested channel (HTTP 404).',
+    'provider-redirect': 'The provider redirected to a host that is not in the approved playlist servers.',
+    'unsupported-stream': 'The provider returned an unsupported format. The recorder supports direct MPEG-TS and unencrypted HLS with MPEG-TS segments.',
     'storage-write-failed': 'The recording could not be saved to the configured destination.',
     interrupted: 'The recorder restarted before the recording finished.',
   };
