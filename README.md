@@ -5,31 +5,18 @@ Tivaro Firebase Hosting site and account API. Capture and playback are pending.
 
 ## Deploy in Dockhand
 
-Paste [compose.yaml](compose.yaml) into a new stack on the Docker host and
-deploy it. The default binds port 8787 to loopback and provides a Docker volume
-for recordings. Open http://localhost:8787 on the Docker host. The first page
-asks you to create the admin password. Once saved, sign in as `admin`.
+Paste [compose.yaml](compose.yaml) into a Dockhand stack on a Linux Docker
+host and deploy it. Open `http://<docker-host-ip>:8787` on your home network.
+The recorder discovers the private IPv4 address on the host's default-route
+interface. The first page asks you to create an admin password, then sign
+in as `admin`. Anyone who reaches the freshly deployed recorder from your
+home network can set its initial password, so open it promptly.
 
-To set up from another computer, forward the port over SSH and open
-http://localhost:8787 in that computer's browser:
-
-```sh
-ssh -L 8787:127.0.0.1:8787 user@docker-host
-```
-
-For a headless Docker host, set `RECORDER_BIND` to that host's LAN IPv4
-address in the Dockhand stack and redeploy. Open `http://<host-ip>:8787` from a
-device on the same trusted network and create the admin password in the web
-page. Anyone on that network who reaches the recorder first can set the initial
-password, so open the page as soon as the stack starts.
-
-For encrypted browser access, use a trusted HTTPS reverse proxy, set
-`RECORDER_HOST` to its browser hostname and port, and forward that Host header.
-Keep the setup port off the public internet.
-
-If upgrading from the previous release, keep the old `RECORDER_ADMIN_PASSWORD`
-for the first start. The recorder migrates it to a salted password hash in the
-state volume. After confirming you can sign in, remove the old stack secret.
+This Compose file uses Linux host networking and needs port 8787 to be
+available on the host. The recorder listens only on loopback and discovered
+private IPv4 addresses. Keep it off the public internet. If Docker runs in a
+VM, use the Docker VM's LAN address. The state volume preserves your
+existing password, pairing, and storage settings on redeploy.
 
 ## Pair and choose storage
 

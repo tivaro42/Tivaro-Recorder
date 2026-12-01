@@ -3,13 +3,9 @@ services:
     image: ghcr.io/tivaro42/tivaro-recorder:latest
     restart: unless-stopped
     init: true
-    ports:
-      - "${RECORDER_BIND:-127.0.0.1}:8787:8787"
+    network_mode: host
     environment:
-      RECORDER_BIND: "${RECORDER_BIND:-127.0.0.1}"
-      RECORDER_ADMIN_PASSWORD: "${RECORDER_ADMIN_PASSWORD:-}"
-      RECORDER_NAME: "${RECORDER_NAME:-Home Recorder}"
-      RECORDER_HOST: "${RECORDER_HOST:-}"
+      RECORDER_DISCOVER_LAN: "1"
     tmpfs:
       - /tmp:size=16m,mode=1777
     volumes:

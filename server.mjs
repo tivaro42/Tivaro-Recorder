@@ -3,6 +3,7 @@ import { randomBytes, scrypt, scryptSync, timingSafeEqual } from 'node:crypto';
 import { readFile, rename, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { isIPv4 } from 'node:net';
+import { networkInterfaces } from 'node:os';
 import { promisify } from 'node:util';
 import { saveStorage, storageConfig, testStorage } from './storage.mjs';
 
@@ -24,7 +25,25 @@ const isLanAddress = address => {
   return first === 10 || (first === 172 && second >= 16 && second <= 31) ||
     (first === 192 && second === 168);
 };
+const automaticLan = process.env.RECORDER_DISCOVER_LAN === '1';
 const lanPort = isLanAddress(bind);
+const listeners = automaticLan ? await localListeners() : ['0.0.0.0'];
+
+async function localListeners() {
+  // Use interfaces carrying a default IPv4 route and never bind a wildcard or public IP.
+  const routes = await readFile('/proc/net/route', 'utf8');
+  const interfaces = networkInterfaces();
+  const addresses = new Set(['127.0.0.1']);
+  for (const line of routes.trim().split('\n').slice(1)) {
+    const [name, destination, , flags, , , , mask] = line.trim().split(/\s+/);
+    if (destination !== '00000000' || mask !== '00000000' || !(Number.parseInt(flags, 16) & 1)) continue;
+    for (const entry of interfaces[name] ?? []) {
+      if (!entry.internal && isLanAddress(entry.address)) addresses.add(entry.address);
+    }
+  }
+  if (addresses.size === 1) console.warn('No private IPv4 address on a default-route interface. Setup is available on localhost.');
+  return [...addresses];
+}
 const allowedHost = process.env.RECORDER_HOST || `${privatePort ? 'localhost' : bind}:${port}`;
 const adminPath = join(stateDir, 'admin.json');
 const derive = promisify(scrypt);
@@ -102,9 +121,13 @@ function passwordPage(response, notice = '', status = 200) {
 async function setupAdmin(request, response, host) {
   const loopback = [`localhost:${port}`, `127.0.0.1:${port}`].includes(host);
   const client = request.socket.remoteAddress?.replace(/^::ffff:/, '') ?? '';
-  const fromLan = lanPort && host === `${bind}:${port}` &&
-    (client === '127.0.0.1' || isLanAddress(client));
-  if (!(privatePort && loopback) && !fromLan) {
+  const localAddress = request.socket.localAddress;
+  const lanHost = automaticLan
+    ? isLanAddress(localAddress) && host === `${localAddress}:${port}`
+    : lanPort && host === `${bind}:${port}`;
+  const fromLan = lanHost && (client === '127.0.0.1' || isLanAddress(client));
+  const fromLoopback = loopback && (automaticLan ? localAddress === '127.0.0.1' : privatePort);
+  if (!fromLoopback && !fromLan) {
     response.writeHead(403).end('Open the recorder directly on its private LAN address, or use its loopback binding.');
     return;
   }
@@ -275,15 +298,26 @@ function page(response, config, notice, codeStatus = 200) {
     ${storageForm(config, notice)}</main></html>`);
 }
 
-createServer(async (request, response) => {
+async function handleRequest(request, response) {
   const host = request.headers.host || '';
   response.setHeader('Cache-Control', 'no-store');
   response.setHeader('Content-Security-Policy', "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'");
   response.setHeader('Referrer-Policy', 'no-referrer');
   response.setHeader('X-Content-Type-Options', 'nosniff');
-  if (host !== allowedHost && host !== `127.0.0.1:${port}` && host !== `localhost:${port}`) {
-    response.writeHead(421).end('Set RECORDER_HOST to the exact browser hostname and port.');
+  const directHost = automaticLan
+    ? host === `${request.socket.localAddress}:${port}` ||
+      (request.socket.localAddress === '127.0.0.1' && host === `localhost:${port}`)
+    : host === allowedHost || host === `127.0.0.1:${port}` || host === `localhost:${port}`;
+  if (!directHost) {
+    response.writeHead(421).end('Open the recorder using its Docker host IP address and port.');
     return;
+  }
+  if (automaticLan) {
+    const client = request.socket.remoteAddress?.replace(/^::ffff:/, '') ?? '';
+    if (client !== '127.0.0.1' && !isLanAddress(client)) {
+      response.writeHead(403).end('The recorder page is available from the private network.');
+      return;
+    }
   }
   if (!admin) {
     await setupAdmin(request, response, host);
@@ -339,6 +373,8 @@ createServer(async (request, response) => {
   } finally {
     storageBusy = false;
   }
-}).listen(port, '0.0.0.0');
+}
+
+for (const address of listeners) createServer(handleRequest).listen(port, address);
 
 poll();
