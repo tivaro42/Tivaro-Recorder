@@ -15,6 +15,9 @@ const directories = {
   host: process.env.RECORDINGS_DIR || '/recordings',
 };
 const port = Number(process.env.PORT || 8787);
+const bind = process.env.RECORDER_BIND || '127.0.0.1';
+const privatePort = bind === '127.0.0.1';
+const allowedHost = process.env.RECORDER_HOST || `${privatePort ? 'localhost' : bind}:${port}`;
 const adminPath = join(stateDir, 'admin.json');
 const derive = promisify(scrypt);
 const formToken = randomBytes(32).toString('hex');
@@ -33,6 +36,12 @@ try {
     const hash = scryptSync(legacyPassword, salt, 32);
     await persistAdmin(salt, hash);
   }
+}
+let lanSetup;
+if (!admin && !privatePort) {
+  const code = randomBytes(16).toString('hex');
+  lanSetup = { code, expiresAt: Date.now() + 30 * 60_000 };
+  console.info(`One-time recorder setup code (valid for 30 minutes): ${code}`);
 }
 let settingPassword = false;
 let pendingLogins = 0;
@@ -82,6 +91,7 @@ function passwordPage(response, notice = '', status = 200) {
     ${notice ? `<p role="status">${escapeHtml(notice)}</p>` : ''}
     <form method="post" action="/setup">
       <input type="hidden" name="token" value="${formToken}">
+      ${lanSetup ? '<p><label>One-time setup code <input name="code" maxlength="32" autocomplete="off" required></label> Copy it from the recorder container logs in Dockhand.</p>' : ''}
       <p><label>Password <input name="password" type="password" autocomplete="new-password" minlength="16" maxlength="128" required></label></p>
       <p><label>Confirm password <input name="confirmation" type="password" autocomplete="new-password" maxlength="128" required></label></p>
       <button>Create password</button>
@@ -90,9 +100,8 @@ function passwordPage(response, notice = '', status = 200) {
 
 async function setupAdmin(request, response, host) {
   const loopback = [`localhost:${port}`, `127.0.0.1:${port}`].includes(host);
-  const privatePort = (process.env.RECORDER_BIND || '127.0.0.1') === '127.0.0.1';
-  if (!loopback || !privatePort) {
-    response.writeHead(403).end('Create the admin password at http://localhost:8787 with RECORDER_BIND set to 127.0.0.1. You can use an SSH tunnel.');
+  if (privatePort && !loopback) {
+    response.writeHead(403).end('Create the admin password from the Docker host or use an SSH tunnel.');
     return;
   }
   if (request.method === 'GET' && request.url === '/') {
@@ -103,7 +112,7 @@ async function setupAdmin(request, response, host) {
     response.writeHead(404).end();
     return;
   }
-  if (request.headers.origin && request.headers.origin !== `http://${host}`) {
+  if (request.headers.origin && ![`http://${host}`, `https://${host}`].includes(request.headers.origin)) {
     response.writeHead(403).end();
     return;
   }
@@ -118,6 +127,17 @@ async function setupAdmin(request, response, host) {
       response.writeHead(status).end();
       return;
     }
+    if (lanSetup) {
+      const code = fields.get('code')?.trim().toLowerCase() ?? '';
+      if (Date.now() >= lanSetup.expiresAt) {
+        passwordPage(response, 'The setup code expired. Restart the recorder to generate a new code.', 403);
+        return;
+      }
+      if (!/^[a-f0-9]{32}$/.test(code) || !timingSafeEqual(Buffer.from(code), Buffer.from(lanSetup.code))) {
+        passwordPage(response, 'Enter the current setup code from the recorder logs.', 403);
+        return;
+      }
+    }
     const password = fields.get('password') ?? '';
     if (password.length < 16 || password.length > 128 || password !== fields.get('confirmation')) {
       passwordPage(response, 'Enter a matching password of 16 to 128 characters.', 400);
@@ -125,6 +145,7 @@ async function setupAdmin(request, response, host) {
     }
     const salt = randomBytes(16);
     await persistAdmin(salt, await derive(password, salt, 32));
+    lanSetup = undefined;
     response.writeHead(303, { Location: '/' }).end();
   } catch {
     if (!response.destroyed) passwordPage(response, 'Could not save the admin password. Check the recorder state volume.', 500);
@@ -264,7 +285,6 @@ function page(response, config, notice, codeStatus = 200) {
 
 createServer(async (request, response) => {
   const host = request.headers.host || '';
-  const allowedHost = process.env.RECORDER_HOST || `localhost:${port}`;
   response.setHeader('Cache-Control', 'no-store');
   response.setHeader('Content-Security-Policy', "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'");
   response.setHeader('Referrer-Policy', 'no-referrer');

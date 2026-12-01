@@ -17,9 +17,14 @@ http://localhost:8787 in that computer's browser:
 ssh -L 8787:127.0.0.1:8787 user@docker-host
 ```
 
-First-run setup requires the loopback binding. After you create the password,
-you can use a trusted HTTPS reverse proxy on your home network. Set
-`RECORDER_HOST` to its browser hostname and port and forward that Host header.
+For a headless Docker host, set `RECORDER_BIND` to that host's LAN IPv4
+address in the Dockhand stack and redeploy. Open `http://<host-ip>:8787` from a
+device on the same trusted network. On first run, copy the one-time setup code
+from the recorder container logs into the password form. The code expires after
+30 minutes. Restart the container to get a fresh code if needed.
+
+For encrypted browser access, use a trusted HTTPS reverse proxy, set
+`RECORDER_HOST` to its browser hostname and port, and forward that Host header.
 Keep the setup port off the public internet.
 
 If upgrading from the previous release, keep the old `RECORDER_ADMIN_PASSWORD`

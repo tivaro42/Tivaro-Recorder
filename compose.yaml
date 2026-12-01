@@ -9,7 +9,7 @@ services:
       RECORDER_BIND: "${RECORDER_BIND:-127.0.0.1}"
       RECORDER_ADMIN_PASSWORD: "${RECORDER_ADMIN_PASSWORD:-}"
       RECORDER_NAME: "${RECORDER_NAME:-Home Recorder}"
-      RECORDER_HOST: "${RECORDER_HOST:-localhost:8787}"
+      RECORDER_HOST: "${RECORDER_HOST:-}"
     tmpfs:
       - /tmp:size=16m,mode=1777
     volumes:
