@@ -1,6 +1,6 @@
 services:
   recorder:
-    build: .
+    image: ghcr.io/tivaro42/tivaro-recorder:latest
     restart: unless-stopped
     init: true
     ports:
