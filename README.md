@@ -61,7 +61,9 @@ After saving storage, the **Recordings** page lists supported video files
 directly inside the configured destination. Select **Delete** and confirm to
 remove a file. Use a dedicated recordings directory since this view also shows
 supported video files you placed there yourself. **Settings** opens Tivaro
-pairing, storage, and the local admin account.
+pairing, storage, the local admin account, and playlist management. Active and recent
+recording jobs are shown above saved files. Recorder playlist edits apply locally
+to the approved Xtream source; use Check live channels to query the provider.
 
 The Google-account recording preview requires the matching Tivaro Android and
 Firebase changes. After pairing an approved Xtream source and saving storage,

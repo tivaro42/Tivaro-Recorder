@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { isIPv4 } from 'node:net';
 import { networkInterfaces } from 'node:os';
 import { promisify } from 'node:util';
-import { startCaptureWorker } from './capture.mjs';
+import { liveChannelCount, startCaptureWorker, xtreamBase } from './capture.mjs';
 import { deleteRecording, listRecordings, saveStorage, storageConfig, testStorage } from './storage.mjs';
 
 const name = (process.env.RECORDER_NAME || 'Home Recorder').trim().slice(0, 80) || 'Home Recorder';
@@ -268,6 +268,90 @@ try {
   if (error.code !== 'ENOENT') throw error;
   await save(newIdentity());
 }
+const playlistOverridesPath = join(stateDir, 'recorder-playlists.json');
+let playlistOverrides = {};
+try {
+  playlistOverrides = JSON.parse(await readFile(playlistOverridesPath, 'utf8'));
+} catch (error) {
+  if (error.code !== 'ENOENT') throw error;
+}
+const channelCounts = new Map();
+let playlistsBusy = false;
+
+function sourcesForRecorder() {
+  return approvedSources?.map(source => {
+    const override = Object.hasOwn(playlistOverrides, source.id) ? playlistOverrides[source.id] : null;
+    if (!override || source.playlist.type !== 'XTREAM') return source;
+    const { name, serverUrl, username, password } = override;
+    return { ...source, playlist: { ...source.playlist, name, serverUrl, username, password, preferredServerSlot: 'PRIMARY' } };
+  });
+}
+
+function playlistsPage(response, notice = '', statusCode = 200) {
+  const sources = sourcesForRecorder()?.filter(source => source.playlist.type === 'XTREAM') ?? [];
+  const content = sources.map(({ id, playlist }) => {
+    const count = channelCounts.get(id);
+    let base = '';
+    try { base = xtreamBase(playlist).href; } catch { /* Allow editing an invalid saved address. */ }
+    return `<section class="card"><h2>${escapeHtml(playlist.name)}</h2>
+      <p class="muted">${count == null ? 'Live channel count unavailable. Select Check live channels.' : `${count.toLocaleString()} live channels`}</p>
+      <form method="post" action="/playlists">
+        <input type="hidden" name="token" value="${formToken}">
+        <input type="hidden" name="source" value="${escapeHtml(id)}">
+        <div class="fields">
+          <label class="field">Name <input name="name" maxlength="256" value="${escapeHtml(playlist.name)}" required></label>
+          <label class="field">Provider URL <input name="server" type="url" maxlength="2048" value="${escapeHtml(base)}" required></label>
+          <label class="field">Username <input name="username" maxlength="512" value="${escapeHtml(playlist.username)}" required></label>
+          <label class="field">Password <input name="password" type="password" maxlength="512" placeholder="Leave blank to keep saved password"></label>
+        </div>
+        <div class="actions"><button name="action" value="save">Save playlist</button>
+          <button class="secondary" name="action" value="count">Check live channels</button></div>
+      </form></section>`;
+  }).join('');
+  render(response, 'Playlists', `${navigation('playlists')}<h1>Playlists</h1>
+    <p class="muted">The recorder uses live channels. Changes apply to this Docker recorder.</p>
+    ${notice ? `<p class="notice" role="status">${escapeHtml(notice)}</p>` : ''}
+    <div class="sidebar">${content || '<p>Pair an approved Xtream playlist from your Tivaro account to get started.</p>'}</div>`, statusCode);
+}
+
+async function updatePlaylist(request, response) {
+  if (playlistsBusy) return playlistsPage(response, 'A playlist request is already running.', 409);
+  playlistsBusy = true;
+  try {
+    const { fields, status } = await formFields(request);
+    if (!fields) {
+      response.writeHead(status).end();
+      return;
+    }
+    const source = sourcesForRecorder()?.find(item => item.id === fields.get('source'));
+    if (!source || source.playlist.type !== 'XTREAM') return playlistsPage(response, 'This playlist is no longer approved.', 404);
+    const action = fields.get('action');
+    if (action === 'count') {
+      channelCounts.set(source.id, await liveChannelCount(source.playlist));
+      return playlistsPage(response, 'Live channel count updated.');
+    }
+    if (action !== 'save') return playlistsPage(response, 'Unknown playlist action.', 400);
+    const name = fields.get('name')?.trim();
+    const serverUrl = fields.get('server')?.trim();
+    const username = fields.get('username')?.trim();
+    const password = fields.get('password') || source.playlist.password;
+    if (!name || name.length > 256 || !username || username.length > 512 || !password || password.length > 512 ||
+        !serverUrl || serverUrl.length > 2048) return playlistsPage(response, 'Enter valid provider details.', 400);
+    const normalized = xtreamBase({ type: 'XTREAM', serverUrl, preferredServerSlot: 'PRIMARY' });
+    const override = { name, serverUrl: normalized.href, username, password };
+    const next = { ...playlistOverrides, [source.id]: override };
+    await writeFile(playlistOverridesPath + '.tmp', JSON.stringify(next), { mode: 0o600 });
+    await rename(playlistOverridesPath + '.tmp', playlistOverridesPath);
+    playlistOverrides = next;
+    channelCounts.delete(source.id);
+    return playlistsPage(response, 'Playlist saved. Check live channels to refresh its count.');
+  } catch {
+    if (!response.destroyed) playlistsPage(response, 'Could not use these provider details. Check the URL, login and connection.', 400);
+  } finally {
+    playlistsBusy = false;
+  }
+}
+
 let approvedSources;
 let expiresAtMs = 0;
 let status = 'Connecting to Tivaro';
@@ -366,10 +450,29 @@ function navigation(current) {
   return `<nav class="nav" aria-label="Recorder">
     ${storage ? `<a href="/" ${current === 'recordings' ? 'aria-current="page"' : ''}>Recordings</a>` : ''}
     <a href="/settings" ${current === 'settings' ? 'aria-current="page"' : ''}>Settings</a>
+    <a href="/playlists" ${current === 'playlists' ? 'aria-current="page"' : ''}>Playlists</a>
     <form method="post" action="/logout">
       <input type="hidden" name="token" value="${formToken}">
       <button class="secondary">Sign out</button>
     </form></nav>`;
+}
+
+let captureJobs = () => [];
+function captureStatus() {
+  const reasons = {
+    'storage-unconfigured': 'Save a recording destination in Settings.',
+    'provider-unavailable': 'The approved provider did not deliver a stream.',
+    'unsupported-stream': 'The provider response was not a direct MPEG-TS stream.',
+    'storage-write-failed': 'The recording could not be saved to the configured destination.',
+    interrupted: 'The recorder restarted before the recording finished.',
+  };
+  const jobs = captureJobs();
+  if (!jobs.length) return '<p class="muted">No jobs received yet.</p>';
+  return `<ul class="recordings">${jobs.map(job => `<li><div>
+    <strong>${escapeHtml(job.title)}</strong>
+    <small>${escapeHtml(reasons[job.reason] ?? new Date(job.startMs).toLocaleString())}</small></div>
+    <span>${escapeHtml(job.status.charAt(0).toUpperCase() + job.status.slice(1))}</span>
+    </li>`).join('')}</ul>`;
 }
 
 async function recordingsPage(response, notice = '', confirmName = '') {
@@ -379,7 +482,7 @@ async function recordingsPage(response, notice = '', confirmName = '') {
     files = await listRecordings(storage, directories);
   } catch {
     render(response, 'Recordings', `${navigation('recordings')}<section class="card"><h1>Recordings</h1>
-      <p role="alert">Could not read the saved destination. <a href="/settings">Check storage settings</a>.</p></section>`, 503);
+      <h2>Recorder jobs</h2>${captureStatus()}<p role="alert">Could not read the saved destination. <a href="/settings">Check storage settings</a>.</p></section>`, 503);
     return;
   }
   if (confirmName && files.some(file => file.name === confirmName)) {
@@ -398,7 +501,9 @@ async function recordingsPage(response, notice = '', confirmName = '') {
   const list = files.sort((a, b) => a.name.localeCompare(b.name)).map(file => `<li>
     <div><strong>${escapeHtml(file.name)}</strong><small>${formatSize.format(file.size / 1_000_000)}</small></div>
     <a class="button secondary" href="/recordings/delete?name=${encodeURIComponent(file.name)}">Delete</a></li>`).join('');
+  response.setHeader('Refresh', '10; url=/');
   render(response, 'Recordings', `${navigation('recordings')}<section class="card"><h1>Recordings</h1>
+    <h2>Recorder jobs</h2>${captureStatus()}<h2>Saved files</h2>
     ${notice || confirmName ? `<p class="notice" role="status">${escapeHtml(notice || 'Recording not found.')}</p>` : ''}
     ${list ? `<ul class="recordings">${list}</ul>` : '<p class="muted">No recordings in this destination yet.</p>'}
     </section>`);
@@ -433,7 +538,7 @@ function page(response, config, notice, codeStatus = 200) {
     <div class="dashboard"><aside class="sidebar"><section class="card">
       <h2>Tivaro connection</h2>
       <p class="muted">${escapeHtml(status)}</p>${pairing}
-      <p><a href="/settings">Refresh status</a></p></section>
+      <div class="actions"><a href="/settings">Refresh status</a><a href="/playlists">Manage playlists</a></div></section>
       <section class="card"><h2>Admin account</h2>
         <form method="post" action="/account">
           <input type="hidden" name="token" value="${formToken}">
@@ -516,6 +621,10 @@ async function handleRequest(request, response) {
     else page(response, { mode: 'local' });
     return;
   }
+  if (request.method === 'GET' && url.pathname === '/playlists') {
+    playlistsPage(response);
+    return;
+  }
   if (request.method === 'GET' && url.pathname === '/settings') {
     page(response, storage ?? { mode: 'local' });
     return;
@@ -540,6 +649,10 @@ async function handleRequest(request, response) {
   }
   if (request.url === '/recordings/delete') {
     await removeRecording(request, response);
+    return;
+  }
+  if (request.url === '/playlists') {
+    await updatePlaylist(request, response);
     return;
   }
   if (request.url === '/account') {
@@ -602,9 +715,9 @@ for (const address of listeners) {
 
 poll();
 
-await startCaptureWorker({
+captureJobs = await startCaptureWorker({
   stateDir, directories, getStorage: () => storage, api,
   getAccount: () => identity.recorderId ? {
-    recorderId: identity.recorderId, profileUid: identity.profileUid, sources: approvedSources,
+    recorderId: identity.recorderId, profileUid: identity.profileUid, sources: sourcesForRecorder(),
   } : null,
 });
