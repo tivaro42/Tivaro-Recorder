@@ -1,7 +1,8 @@
 # Tivaro Home Recorder setup
 
 The recorder provides Tivaro browser pairing and storage setup. It requires the
-Tivaro Firebase Hosting site and account API. Capture and playback are pending.
+Tivaro Firebase Hosting site and account API. Google-account capture requires
+the recording-job API update. Playback is pending.
 
 ## Deploy in Dockhand
 
