@@ -86,7 +86,11 @@ export async function startCaptureWorker({ stateDir, directories, getStorage, ge
   }
   const update = job => mutate(current => ({ ...current, [job.id]: job }));
   const report = (account, job) => api('recordingReport', { ...account, id: job.id, status: job.status, reason: job.reason,
-    playbackHost: job.status === 'recording' ? playbackHost : undefined });
+    playbackHost: job.status === 'recording' ? playbackHost : undefined,
+    captureStartedAtMs: job.captureStartedAtMs, captureEndedAtMs: job.captureEndedAtMs });
+  const captureTimes = state => ({
+    captureStartedAtMs: state.startedAtMs, captureEndedAtMs: state.endedAtMs,
+  });
   const removing = new Set();
   async function removeJob(account, requested) {
     const id = requested.id;
@@ -191,6 +195,20 @@ export async function startCaptureWorker({ stateDir, directories, getStorage, ge
     } catch {
       // Previously accepted schedules remain available during network outages.
     }
+    const capturing = active;
+    const recording = capturing && jobs[capturing.id];
+    if (recording?.status === 'recording' && recording.recorderId === account.recorderId && capturing.startedAtMs) {
+      const version = capturing.endedAtMs ?? capturing.startedAtMs;
+      if (capturing.reportedTiming !== version) {
+        try {
+          const result = await report(account, { ...recording, ...captureTimes(capturing) });
+          if (result?.job?.stopRequested) await stopJob(account, recording);
+          capturing.reportedTiming = version;
+        } catch {
+          // Retry on the next poll, independently of the stream capture.
+        }
+      }
+    }
     const scheduled = Object.values(jobs).filter(job => job.recorderId === account.recorderId && job.status === 'scheduled')
       .sort((a, b) => a.startMs - b.startMs);
     for (const job of scheduled) {
@@ -263,6 +281,7 @@ export async function startCaptureWorker({ stateDir, directories, getStorage, ge
       try {
         await pipeline(xtreamStream(hls, ts, stop, approvedOrigins), async function* (chunks) {
           for await (const chunk of chunks) {
+            if (chunk.length && !captureState.startedAtMs) captureState.startedAtMs = Date.now();
             bytes += chunk.length;
             if (bytes > MAX_BYTES) throw new Error('Recording exceeds spool limit');
             yield chunk;
@@ -272,6 +291,7 @@ export async function startCaptureWorker({ stateDir, directories, getStorage, ge
         if (!stop.aborted && (!bytes || !(error instanceof StreamError))) throw error;
       } finally {
         captureState.finalizing = true;
+        if (captureState.startedAtMs) captureState.endedAtMs = Date.now();
         await finishPlayback?.().catch(() => {});
         finishPlayback = undefined;
       }
@@ -287,9 +307,9 @@ export async function startCaptureWorker({ stateDir, directories, getStorage, ge
       const completed = !requestedStop.aborted && (deadline.aborted || Date.now() >= job.endMs);
       reason = 'storage-write-failed';
       await commitCapture(dest, directories, output, captureFilename(job));
-      await update({ ...job, destination: storageKey(dest, directories), status: completed ? 'completed' : 'partial', stopRequested: false });
+      await update({ ...job, ...captureTimes(captureState), destination: storageKey(dest, directories), status: completed ? 'completed' : 'partial', stopRequested: false });
     } catch (error) {
-      await update({ ...job, status: 'failed', stopRequested: false, reason: error instanceof StreamError || error instanceof StorageError ? error.reason : reason });
+      await update({ ...job, ...captureTimes(captureState), status: 'failed', stopRequested: false, reason: error instanceof StreamError || error instanceof StorageError ? error.reason : reason });
     } finally {
       await finishPlayback?.().catch(() => {});
       await unlink(output).catch(() => {});
@@ -312,8 +332,8 @@ export async function startCaptureWorker({ stateDir, directories, getStorage, ge
     list() {
       const account = getAccount();
       return Object.values(jobs).filter(job => job.recorderId === account?.recorderId && job.status !== 'deleted')
-        .map(job => active?.id === job.id && active.controller.signal.aborted
-          ? { ...job, stopRequested: true } : job)
+        .map(job => active?.id === job.id && job.status === 'recording'
+          ? { ...job, ...captureTimes(active), stopRequested: active.controller.signal.aborted } : job)
         .sort((a, b) => b.startMs - a.startMs);
     },
     async stop(id) {

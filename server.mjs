@@ -55,6 +55,7 @@ const assets = new Map(await Promise.all([
   ['/recorder.css', 'text/css; charset=utf-8'],
   ['/tivaro.png', 'image/png'],
   ['/watch.js', 'text/javascript; charset=utf-8'],
+  ['/progress.js', 'text/javascript; charset=utf-8'],
 ].map(async ([path, type]) => [path, { type, data: await readFile(new URL(`./public${path}`, import.meta.url)) }])));
 assets.set('/hls.min.js', {
   type: 'text/javascript; charset=utf-8',
@@ -488,6 +489,24 @@ async function stopRecordingJob(request, response) {
   }
 }
 
+function recordingProgress(job) {
+  if (job.status !== 'recording') return '';
+  const start = job.captureStartedAtMs;
+  if (!start) return '<small>Waiting for video…</small>';
+  const mark = job.captureEndedAtMs ?? Date.now();
+  const total = Math.max(1, job.endMs - start);
+  const elapsed = Math.max(0, Math.min(mark - start, total));
+  const duration = ms => {
+    const seconds = Math.floor(ms / 1000);
+    const min = Math.floor(seconds / 60);
+    return `${min}:${String(seconds % 60).padStart(2, '0')}`;
+  };
+  return `<div class="recording-progress" data-start="${start}" data-end="${job.endMs}"
+    data-finished="${job.captureEndedAtMs ?? ''}">
+    <progress aria-label="Recording progress" max="${total}" value="${elapsed}"></progress>
+    <small>${duration(elapsed)} of ${duration(total)}</small></div>`;
+}
+
 function captureStatus() {
   const reasons = {
     'storage-unconfigured': 'Save a recording destination in Settings.',
@@ -512,15 +531,16 @@ function captureStatus() {
   if (!jobs.length) return '<p class="muted">No jobs received yet.</p>';
   return `<ul class="recordings">${jobs.map(job => `<li><div>
     <strong>${escapeHtml(job.title)}</strong>
-    <small>${escapeHtml(reasons[job.reason] ?? new Date(job.startMs).toLocaleString())}</small></div>
-    <div class="actions"><span>${job.stopRequested ? 'Stopping' : escapeHtml(job.status.charAt(0).toUpperCase() + job.status.slice(1))}</span>
-      ${!job.stopRequested && ['queued', 'scheduled', 'recording'].includes(job.status) ? `<form method="post" action="/recordings/stop">
+    <small>${escapeHtml(reasons[job.reason] ?? new Date(job.startMs).toLocaleString())}</small>
+    ${recordingProgress(job)}</div>
+    <div class="actions"><span>${job.captureEndedAtMs && job.status === 'recording' ? 'Saving' : job.stopRequested ? 'Stopping' : escapeHtml(job.status.charAt(0).toUpperCase() + job.status.slice(1))}</span>
+      ${!job.stopRequested && !job.captureEndedAtMs && ['queued', 'scheduled', 'recording'].includes(job.status) ? `<form method="post" action="/recordings/stop">
         <input type="hidden" name="token" value="${formToken}">
         <input type="hidden" name="job" value="${escapeHtml(job.id)}">
         <button class="secondary">${job.status === 'recording' ? 'Stop' : 'Cancel'}</button></form>` : ''}
       ${job.status === 'recording' ? `<a class="button secondary" href="/recordings/watch/${encodeURIComponent(job.id)}">Play from beginning</a>` : ''}
       ${removableJob(job) ? `<a class="button secondary" href="/recordings/delete?job=${encodeURIComponent(job.id)}">Delete</a>` : ''}</div>
-    </li>`).join('')}</ul>`;
+    </li>`).join('')}</ul><script src="/progress.js" defer></script>`;
 }
 
 async function watchRecording(response, id) {

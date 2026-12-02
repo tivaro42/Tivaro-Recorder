@@ -77,3 +77,5 @@ a:not(.button) { color: var(--accent); text-underline-offset: .25em; }
 .recordings .actions form { margin: 0; }
 .watch video { width: 100%; display: block; margin-top: 1rem; border-radius: .75rem; background: #000; }
 .watch .muted { margin-top: .6rem; }
+.recording-progress { min-width: min(12rem, 100%); margin-top: .35rem; }
+.recording-progress progress { width: 100%; accent-color: var(--accent); }
