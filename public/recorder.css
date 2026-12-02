@@ -74,3 +74,4 @@ a:not(.button) { color: var(--accent); text-underline-offset: .25em; }
 .recordings strong { overflow-wrap: anywhere; }
 .recordings small { display: block; }
 .danger { background: #ffb2b9; color: #351019; }
+.recordings .actions form { margin: 0; }

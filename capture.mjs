@@ -48,7 +48,7 @@ export async function liveChannelCount(source) {
   return new Set(channels.map(channel => channel?.stream_id).filter(id => /^\d{1,20}$/.test(id))).size;
 }
 
-const terminal = new Set(['completed', 'partial', 'failed', 'missed']);
+const terminal = new Set(['completed', 'partial', 'failed', 'missed', 'cancelled']);
 export function captureFilename(job) {
   const title = job.title.replace(/[^A-Za-z0-9 _().-]/g, '').trim().slice(0, 100);
   return `Tivaro ${title || 'Recording'} ${job.id}.ts`;
@@ -76,7 +76,7 @@ export async function startCaptureWorker({ stateDir, directories, getStorage, ge
   }
 
   let pendingWrite = Promise.resolve();
-  let activeJobId;
+  let active;
   function mutate(change) {
     const saved = pendingWrite.then(() => save(change(jobs)));
     pendingWrite = saved.catch(() => {});
@@ -128,13 +128,25 @@ export async function startCaptureWorker({ stateDir, directories, getStorage, ge
     }
   }
 
+  async function stopJob(account, requested) {
+    if (active?.id === requested.id && active.recorderId === account.recorderId) {
+      if (!active.finalizing) active.controller.abort();
+      return;
+    }
+    await mutate(current => {
+      const job = current[requested.id] ?? { ...requested, recorderId: account.recorderId };
+      if (job.recorderId !== account.recorderId || !['queued', 'scheduled'].includes(job.status)) return current;
+      return { ...current, [job.id]: { ...job, status: 'cancelled', stopRequested: false, reported: false } };
+    });
+  }
+
   const work = async () => {
     const current = getAccount();
     if (!current) return;
     const { sources, ...account } = current;
     for (const job of Object.values(jobs)) {
       if (job.recorderId !== account.recorderId) continue;
-      if (job.status === 'recording' && job.id !== activeJobId) {
+      if (job.status === 'recording' && job.id !== active?.id) {
         await unlink(join(spool, job.id + '.tmp')).catch(() => {});
         await update({ ...job, status: 'failed', reason: 'interrupted' });
       }
@@ -156,7 +168,8 @@ export async function startCaptureWorker({ stateDir, directories, getStorage, ge
       }
     }
     try {
-      const { jobs: incoming, deletions = [] } = await api('recordingPending', account);
+      const { jobs: incoming, deletions = [], stops = [] } = await api('recordingPending', account);
+      for (const job of stops) await stopJob(account, job);
       for (const job of deletions) {
         try {
           await removeJob(account, job);
@@ -166,6 +179,10 @@ export async function startCaptureWorker({ stateDir, directories, getStorage, ge
       }
       for (const job of incoming) {
         if (jobs[job.id]) continue;
+        if (job.stopRequested) {
+          await stopJob(account, job);
+          continue;
+        }
         await update({ ...job, recorderId: account.recorderId, status: 'scheduled' });
       }
     } catch {
@@ -175,13 +192,18 @@ export async function startCaptureWorker({ stateDir, directories, getStorage, ge
       .sort((a, b) => a.startMs - b.startMs);
     for (const job of scheduled) {
       if (Date.now() >= job.latestStartMs) {
-        await update({ ...job, status: 'missed' });
+        await mutate(current => current[job.id]?.status === 'scheduled'
+          ? { ...current, [job.id]: { ...current[job.id], status: 'missed' } }
+          : current);
         continue;
       }
       if (!job.acknowledged) {
         try {
-          await report(account, job);
-          await update({ ...job, acknowledged: true });
+          const result = await report(account, job);
+          if (result?.job?.stopRequested) await stopJob(account, job);
+          else await mutate(current => current[job.id]?.status === 'scheduled'
+            ? { ...current, [job.id]: { ...current[job.id], acknowledged: true } }
+            : current);
         } catch {
           // One failed report should not delay every previously accepted schedule.
           break;
@@ -190,7 +212,7 @@ export async function startCaptureWorker({ stateDir, directories, getStorage, ge
     }
     const due = scheduled.find(job => jobs[job.id].status === 'scheduled' &&
       Date.now() >= job.startMs && Date.now() < job.latestStartMs);
-    if (!due || activeJobId) return;
+    if (!due || active) return;
     const dest = getStorage();
     const output = join(spool, due.id + '.tmp');
     const job = { ...due, status: 'recording' };
@@ -203,17 +225,23 @@ export async function startCaptureWorker({ stateDir, directories, getStorage, ge
       if (sources) await update({ ...job, status: 'failed', reason: 'provider-unavailable' });
       return;
     }
-    activeJobId = job.id;
-    // Run capture separately so additional jobs get acknowledged while a stream is active.
-    capture(account, job, source, dest, output).catch(() => {}).finally(() => { activeJobId = undefined; });
+    const captureState = { id: job.id, recorderId: account.recorderId, controller: new AbortController(), finalizing: false };
+    active = captureState;
+    // Run capture separately so stop commands remain responsive.
+    capture(account, job, source, dest, output, captureState).catch(() => {}).finally(() => { active = undefined; });
   };
 
-  async function capture(account, job, source, dest, output) {
-    // The claim state is durable before any provider request.
+  async function capture(account, job, source, dest, output, captureState) {
     await update(job);
-    await report(account, job).catch(() => {});
+    const result = await report(account, job).catch(() => {});
+    if (result?.job?.stopRequested) captureState.controller.abort();
+    const requestedStop = captureState.controller.signal;
     let reason = 'provider-unavailable';
     try {
+      if (requestedStop.aborted) {
+        await update({ ...job, status: 'cancelled', stopRequested: false });
+        return;
+      }
       const playlist = source.playlist;
       const hls = xtreamUrl(playlist, job.channelId, 'm3u8');
       const ts = xtreamUrl(playlist, job.channelId, 'ts');
@@ -224,7 +252,8 @@ export async function startCaptureWorker({ stateDir, directories, getStorage, ge
           if (['http:', 'https:'].includes(url.protocol) && !url.username && !url.password) approvedOrigins.add(url.origin);
         } catch { /* A backup server is optional. */ }
       }
-      const stop = AbortSignal.timeout(Math.max(1, job.endMs - Date.now()));
+      const deadline = AbortSignal.timeout(Math.max(1, job.endMs - Date.now()));
+      const stop = AbortSignal.any([deadline, requestedStop]);
       let bytes = 0;
       try {
         await pipeline(xtreamStream(hls, ts, stop, approvedOrigins), async function* (chunks) {
@@ -237,14 +266,22 @@ export async function startCaptureWorker({ stateDir, directories, getStorage, ge
       } catch (error) {
         if (!stop.aborted && (!bytes || !(error instanceof StreamError))) throw error;
       }
-      const completed = stop.aborted || Date.now() >= job.endMs;
-      const file = await stat(output);
-      if (file.size < 188) throw new Error('No recording data');
+      captureState.finalizing = true;
+      const file = await stat(output).catch(error => {
+        if (error.code === 'ENOENT' && requestedStop.aborted) return null;
+        throw error;
+      });
+      if (requestedStop.aborted && (!file || file.size < 188)) {
+        await update({ ...job, status: 'cancelled', stopRequested: false });
+        return;
+      }
+      if (!file || file.size < 188) throw new Error('No recording data');
+      const completed = !requestedStop.aborted && (deadline.aborted || Date.now() >= job.endMs);
       reason = 'storage-write-failed';
       await commitCapture(dest, directories, output, captureFilename(job));
-      await update({ ...job, destination: storageKey(dest, directories), status: completed ? 'completed' : 'partial' });
+      await update({ ...job, destination: storageKey(dest, directories), status: completed ? 'completed' : 'partial', stopRequested: false });
     } catch (error) {
-      await update({ ...job, status: 'failed', reason: error instanceof StreamError || error instanceof StorageError ? error.reason : reason });
+      await update({ ...job, status: 'failed', stopRequested: false, reason: error instanceof StreamError || error instanceof StorageError ? error.reason : reason });
     } finally {
       await unlink(output).catch(() => {});
     }
@@ -259,7 +296,19 @@ export async function startCaptureWorker({ stateDir, directories, getStorage, ge
     list() {
       const account = getAccount();
       return Object.values(jobs).filter(job => job.recorderId === account?.recorderId && job.status !== 'deleted')
+        .map(job => active?.id === job.id && active.controller.signal.aborted
+          ? { ...job, stopRequested: true } : job)
         .sort((a, b) => b.startMs - a.startMs);
+    },
+    async stop(id) {
+      const current = getAccount();
+      const job = jobs[id];
+      if (!current || !job || job.recorderId !== current.recorderId ||
+          !['queued', 'scheduled', 'recording'].includes(job.status)) {
+        throw new Error('This recording is no longer running or scheduled.');
+      }
+      const { sources, ...account } = current;
+      await stopJob(account, job);
     },
     async remove(id) {
       const current = getAccount();

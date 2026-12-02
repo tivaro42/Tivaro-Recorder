@@ -62,7 +62,9 @@ directly inside the configured destination. Select **Delete** and confirm to
 remove a file. Use a dedicated recordings directory since this view also shows
 supported video files you placed there yourself. **Settings** opens Tivaro
 pairing, storage, the local admin account, and playlist management. Active and recent
-recording jobs are shown above saved files. Use **Delete** on a finished or
+recording jobs are shown above saved files. Use **Cancel** to prevent a
+scheduled job from starting or **Stop** to end an active job and keep captured
+video if available. Use **Delete** on a finished or
 failed job to remove it from the recorder and the Tivaro library. A deletion
 requested in Tivaro waits for the recorder to acknowledge it. Recorder playlist edits apply locally
 to the approved Xtream source; use Check live channels to query the provider.

@@ -463,7 +463,21 @@ function navigation(current) {
 
 let captureWorker;
 const captureJobs = () => captureWorker?.list() ?? [];
-const removableJob = job => ['completed', 'partial', 'failed', 'missed'].includes(job.status);
+const removableJob = job => ['completed', 'partial', 'failed', 'missed', 'cancelled'].includes(job.status);
+async function stopRecordingJob(request, response) {
+  const { fields, status } = await formFields(request).catch(() => ({ status: 400 }));
+  if (!fields) {
+    response.writeHead(status).end();
+    return;
+  }
+  try {
+    await captureWorker.stop(fields.get('job'));
+    response.writeHead(303, { Location: '/' }).end();
+  } catch {
+    await recordingsPage(response, 'This job is no longer running or scheduled.');
+  }
+}
+
 function captureStatus() {
   const reasons = {
     'storage-unconfigured': 'Save a recording destination in Settings.',
@@ -489,7 +503,11 @@ function captureStatus() {
   return `<ul class="recordings">${jobs.map(job => `<li><div>
     <strong>${escapeHtml(job.title)}</strong>
     <small>${escapeHtml(reasons[job.reason] ?? new Date(job.startMs).toLocaleString())}</small></div>
-    <div class="actions"><span>${escapeHtml(job.status.charAt(0).toUpperCase() + job.status.slice(1))}</span>
+    <div class="actions"><span>${job.stopRequested ? 'Stopping' : escapeHtml(job.status.charAt(0).toUpperCase() + job.status.slice(1))}</span>
+      ${!job.stopRequested && ['queued', 'scheduled', 'recording'].includes(job.status) ? `<form method="post" action="/recordings/stop">
+        <input type="hidden" name="token" value="${formToken}">
+        <input type="hidden" name="job" value="${escapeHtml(job.id)}">
+        <button class="secondary">${job.status === 'recording' ? 'Stop' : 'Cancel'}</button></form>` : ''}
       ${removableJob(job) ? `<a class="button secondary" href="/recordings/delete?job=${encodeURIComponent(job.id)}">Delete</a>` : ''}</div>
     </li>`).join('')}</ul>`;
 }
@@ -686,6 +704,10 @@ async function handleRequest(request, response) {
     }
     sessions.delete(sessionId(request));
     response.writeHead(303, { Location: '/', 'Set-Cookie': 'tivaro_session=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0' }).end();
+    return;
+  }
+  if (request.url === '/recordings/stop') {
+    await stopRecordingJob(request, response);
     return;
   }
   if (request.url === '/recordings/delete') {
