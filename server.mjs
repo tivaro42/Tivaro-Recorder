@@ -539,7 +539,7 @@ function captureStatus() {
         <input type="hidden" name="token" value="${formToken}">
         <input type="hidden" name="job" value="${escapeHtml(job.id)}">
         <button class="secondary">${job.status === 'recording' ? 'Stop' : 'Cancel'}</button></form>` : ''}
-      ${job.status === 'recording' ? `<a class="button secondary" href="/recordings/watch/${encodeURIComponent(job.id)}">Play from beginning</a>` : ''}
+      ${job.status === 'recording' ? `<a class="button secondary" href="/recordings/watch/${encodeURIComponent(job.id)}">Play</a>` : ''}
       ${removableJob(job) ? `<a class="button secondary" href="/recordings/delete?job=${encodeURIComponent(job.id)}">Delete</a>` : ''}</div>
     </li>`).join('')}</ul><script src="/progress.js" defer></script>`;
 }
@@ -620,7 +620,17 @@ async function watchRecording(response, id) {
   render(response, job.title, `${navigation('recordings')}<section class="card watch">
     <h1>${escapeHtml(job.title)}</h1>
     <video controls playsinline preload="metadata" data-manifest="/recordings/media/${id}/index.m3u8"></video>
-    <p class="muted" role="status">Preparing playback from the beginning…</p>
+    <p class="muted" role="status">Preparing playback…</p>
+    <dialog class="card" id="resume-recording">
+      <form method="dialog">
+        <h2>Resume recording?</h2>
+        <p class="muted">You’ve already watched part of this recording.</p>
+        <div class="actions">
+          <button class="secondary" value="restart">Start over</button>
+          <button value="resume" autofocus>Resume</button>
+        </div>
+      </form>
+    </dialog>
     <script src="/hls.min.js" defer></script><script src="/watch.js" defer></script>
     </section>`);
 }
@@ -809,6 +819,15 @@ async function handleRequest(request, response) {
   const url = new URL(request.url, 'http://localhost');
   const watch = request.method === 'GET' && watchPath.exec(url.pathname);
   const media = request.method === 'GET' && mediaPath.exec(url.pathname);
+  const probe = request.method === 'HEAD' &&
+    /^\/recordings\/media\/([a-f0-9-]{36})\/(index\.m3u8|saved\.ts)$/.exec(url.pathname);
+  if (probe) {
+    if (!playbackAuthorized(request, probe[1])) return response.writeHead(401).end();
+    const available = probe[2] === 'saved.ts'
+      ? captureWorker?.savedPlayback(probe[1])
+      : captureJobs().some(job => job.id === probe[1] && ['recording', 'completed', 'partial'].includes(job.status));
+    return response.writeHead(available ? 204 : 404).end();
+  }
   const saved = request.method === 'GET' && /^\/recordings\/media\/([a-f0-9-]{36})\/saved\.ts$/.exec(url.pathname);
   if (saved) {
     if (!playbackAuthorized(request, saved[1])) return response.writeHead(401).end();
