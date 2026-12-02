@@ -1,13 +1,14 @@
 import { pipeline } from 'node:stream/promises';
 import { createServer } from 'node:http';
-import { randomBytes, scrypt, scryptSync, timingSafeEqual } from 'node:crypto';
+import { createHash, createHmac, randomBytes, scrypt, scryptSync, timingSafeEqual } from 'node:crypto';
 import { open, readFile, rename, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { isIPv4 } from 'node:net';
 import { networkInterfaces } from 'node:os';
+import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import { liveChannelCount, startCaptureWorker, xtreamBase } from './capture.mjs';
-import { deleteRecording, listRecordings, saveStorage, storageConfig, testStorage } from './storage.mjs';
+import { deleteRecording, listRecordings, openSavedRecording, saveStorage, storageConfig, testStorage } from './storage.mjs';
 
 const name = (process.env.RECORDER_NAME || 'Home Recorder').trim().slice(0, 80) || 'Home Recorder';
 const origin = 'https://tivaro-ce352.web.app';
@@ -543,6 +544,73 @@ function captureStatus() {
     </li>`).join('')}</ul><script src="/progress.js" defer></script>`;
 }
 
+function playbackAuthorized(request, id) {
+  const match = /^Bearer (\d{13})\.([a-f0-9]{64})$/.exec(request.headers.authorization ?? '');
+  if (!identity?.recorderId || !match || Number(match[1]) <= Date.now()) return false;
+  const key = createHash('sha256').update(identity.secret).digest('hex');
+  const expected = createHmac('sha256', key)
+    .update(`tivaro-playback:${identity.recorderId}:${id}:${match[1]}`).digest();
+  return timingSafeEqual(expected, Buffer.from(match[2], 'hex'));
+}
+
+let savedPlayback;
+async function serveSavedRecording(request, response, id) {
+  const saved = captureWorker?.savedPlayback(id);
+  if (!saved) return response.writeHead(404).end();
+  // Keep at most one SMB file staged. Open response streams can finish when the cache changes.
+  let handle;
+  try {
+    if (saved.dest.mode === 'smb') {
+      if (savedPlayback?.id !== id || savedPlayback.dest !== saved.dest) {
+        if (savedPlayback?.loading) return response.writeHead(503).end();
+        const prior = savedPlayback;
+        const entry = { id, dest: saved.dest, loading: true };
+        savedPlayback = entry;
+        clearTimeout(prior?.timer);
+        if (prior) void prior.file.then(file => file.close()).catch(() => {});
+        entry.file = openSavedRecording(saved.dest, directories, saved.name, stateDir);
+        try { await entry.file; }
+        catch (error) { if (savedPlayback === entry) savedPlayback = undefined; throw error; }
+        finally { entry.loading = false; }
+      }
+      const entry = savedPlayback;
+      const cached = await entry.file;
+      if (savedPlayback !== entry) return response.writeHead(503).end();
+      // Each response owns its descriptor, so aborting a seek leaves the cache intact.
+      handle = await open(`/proc/self/fd/${cached.fd}`, 'r');
+      if (savedPlayback !== entry) return response.writeHead(503).end();
+      clearTimeout(entry.timer);
+      entry.timer = setTimeout(() => {
+        if (savedPlayback === entry) savedPlayback = undefined;
+        void cached.close().catch(() => {});
+      }, 15 * 60_000).unref();
+    } else {
+      handle = await openSavedRecording(saved.dest, directories, saved.name, stateDir);
+    }
+    const { size } = await handle.stat();
+    const range = request.headers.range;
+    const match = /^bytes=(\d+)-(\d*)$/.exec(range ?? '');
+    const start = match ? Number(match[1]) : 0;
+    const end = match?.[2] ? Math.min(Number(match[2]), size - 1) : size - 1;
+    if ((range && !match) || !Number.isSafeInteger(start) || start > end) {
+      return response.writeHead(416, { 'Content-Range': `bytes */${size}` }).end();
+    }
+    const headers = {
+      'Content-Type': 'video/mp2t', 'Content-Length': end - start + 1, 'Accept-Ranges': 'bytes',
+      'Cache-Control': 'no-store',
+    };
+    if (range) headers['Content-Range'] = `bytes ${start}-${end}/${size}`;
+    const stream = handle.createReadStream({ start, end, autoClose: false });
+    response.writeHead(range ? 206 : 200, headers);
+    await pipeline(stream, response);
+  } catch {
+    if (!response.headersSent) response.writeHead(503).end();
+    else response.destroy();
+  } finally {
+    if (handle) await handle.close().catch(() => {});
+  }
+}
+
 async function watchRecording(response, id) {
   const job = captureJobs().find(item => item.id === id && ['recording', 'completed', 'partial'].includes(item.status));
   if (!job) return response.writeHead(404).end('This recording is unavailable for playback.');
@@ -557,11 +625,17 @@ async function watchRecording(response, id) {
     </section>`);
 }
 
-async function sendPlaybackAsset(response, id, name) {
+async function sendPlaybackAsset(response, id, name, fromBeginning = false) {
   const asset = await captureWorker?.playbackAsset(id, name);
   if (!asset) {
     const preparing = name === 'index.m3u8' && captureJobs().some(job => job.id === id && job.status === 'recording');
     return response.writeHead(preparing ? 204 : 404).end();
+  }
+  if (fromBeginning && name === 'index.m3u8') {
+    const manifest = await readFile(asset.path, 'utf8').catch(() => null);
+    if (!manifest) return response.writeHead(503).end();
+    return response.writeHead(200, { 'Content-Type': 'application/vnd.apple.mpegurl', 'Cache-Control': 'no-store' })
+      .end(manifest.replace('#EXTM3U\n', '#EXTM3U\n#EXT-X-START:TIME-OFFSET=0,PRECISE=YES\n'));
   }
   const file = await open(asset.path, 'r').catch(() => null);
   if (!file) return response.writeHead(404).end();
@@ -735,6 +809,22 @@ async function handleRequest(request, response) {
   const url = new URL(request.url, 'http://localhost');
   const watch = request.method === 'GET' && watchPath.exec(url.pathname);
   const media = request.method === 'GET' && mediaPath.exec(url.pathname);
+  const saved = request.method === 'GET' && /^\/recordings\/media\/([a-f0-9-]{36})\/saved\.ts$/.exec(url.pathname);
+  if (saved) {
+    if (!playbackAuthorized(request, saved[1])) return response.writeHead(401).end();
+    return serveSavedRecording(request, response, saved[1]);
+  }
+  if (media && playbackAuthorized(request, media[1])) {
+    if (media[2] === 'index.m3u8') {
+      for (let attempt = 0; attempt < 12 && !response.destroyed; attempt++) {
+        if (await captureWorker?.playbackAsset(media[1], media[2])) break;
+        await delay(1000);
+      }
+      if (response.destroyed) return;
+      if (!await captureWorker?.playbackAsset(media[1], media[2])) return response.writeHead(503).end();
+    }
+    return sendPlaybackAsset(response, media[1], media[2], true);
+  }
   if (!signedIn(request)) {
     if (media) response.writeHead(401).end();
     else signInPage(response, '', 200, watch ? url.pathname : '/');

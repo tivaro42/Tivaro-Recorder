@@ -86,7 +86,7 @@ export async function startCaptureWorker({ stateDir, directories, getStorage, ge
   }
   const update = job => mutate(current => ({ ...current, [job.id]: job }));
   const report = (account, job) => api('recordingReport', { ...account, id: job.id, status: job.status, reason: job.reason,
-    playbackHost: job.status === 'recording' ? playbackHost : undefined,
+    playbackHost: ['recording', 'completed', 'partial'].includes(job.status) ? playbackHost : undefined,
     captureStartedAtMs: job.captureStartedAtMs, captureEndedAtMs: job.captureEndedAtMs });
   const captureTimes = state => ({
     captureStartedAtMs: state.startedAtMs, captureEndedAtMs: state.endedAtMs,
@@ -322,6 +322,14 @@ export async function startCaptureWorker({ stateDir, directories, getStorage, ge
   }
   tick();
   return {
+    savedPlayback(id) {
+      const job = jobs[id];
+      const dest = getStorage();
+      if (!job || !dest || job.recorderId !== getAccount()?.recorderId ||
+          !['completed', 'partial'].includes(job.status) || job.deleting ||
+          (job.destination && job.destination !== storageKey(dest, directories))) return null;
+      return { dest, name: captureFilename(job) };
+    },
     async playbackAsset(id, name) {
       const job = jobs[id];
       const account = getAccount();

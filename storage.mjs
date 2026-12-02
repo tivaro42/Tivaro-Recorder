@@ -214,3 +214,28 @@ export async function commitCapture(config, directories, spool, name) {
     throw new StorageError('storage-rename-failed');
   }
 }
+
+
+export async function openSavedRecording(config, directories, name, stateDir) {
+  if (!recordingName(name)) throw new Error('Invalid recording filename.');
+  if (config.mode !== 'smb') {
+    const handle = await open(join(directories[config.mode], name), constants.O_RDONLY | constants.O_NOFOLLOW);
+    if ((await handle.stat()).isFile()) return handle;
+    await handle.close();
+    throw new Error('Recording not found.');
+  }
+  const entries = await listRecordings(config, directories);
+  const entry = entries.find(file => file.name === name);
+  if (!entry || entry.size > 20 * 1024 ** 3) throw new Error('Recording unavailable.');
+  const directory = await mkdtemp(join(stateDir, 'saved-playback-'));
+  try {
+    const path = join(directory, 'recording.ts');
+    await withSmb(config, run => run(`get "${name}" "${path}"`, 600_000));
+    const handle = await open(path, 'r');
+    if ((await handle.stat()).size === entry.size) return handle;
+    await handle.close();
+    throw new Error('Incomplete SMB recording.');
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+}
