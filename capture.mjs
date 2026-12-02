@@ -175,7 +175,7 @@ export async function startCaptureWorker({ stateDir, directories, getStorage, ge
       }
     }
     try {
-      const { jobs: incoming, deletions = [], stops = [] } = await api('recordingPending', account);
+      const { jobs: incoming, deletions = [], stops = [] } = await api('recordingPending', { ...account, playbackHost });
       for (const job of stops) await stopJob(account, job);
       for (const job of deletions) {
         try {
