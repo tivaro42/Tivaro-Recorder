@@ -61,6 +61,7 @@ async function withSmb(config, operation) {
     const run = (command, timeout = 8000) => exec('smbclient', [...args, '-c', command], { env: { ...process.env, LC_ALL: 'C' }, timeout, maxBuffer: 512_000 });
     return await operation(run, temporary);
   } catch (error) {
+    if (error instanceof StorageError) throw error;
     const diagnostic = `${error.stdout ?? ''}\n${error.stderr ?? ''}`;
     if (/NT_STATUS_(LOGON_FAILURE|WRONG_PASSWORD|ACCOUNT_DISABLED)/.test(diagnostic)) {
       throw new Error('SMB sign-in failed. Check the username, password, and domain.');
@@ -102,17 +103,27 @@ async function testSmb(config, filename) {
 const recordingName = value => typeof value === 'string' &&
   /^[a-zA-Z0-9][a-zA-Z0-9 _().-]{0,219}\.(?:ts|m2ts|mp4|mkv|webm)$/i.test(value);
 
+export class StorageError extends Error {
+  constructor(reason) {
+    super(reason);
+    this.reason = reason;
+  }
+}
+
+function smbFileRows(output) {
+  return output.split('\n').flatMap(line => {
+    const match = /^\s+(.+?)\s+([A-Z]*)\s+(\d+)\s+(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)\s/.exec(line);
+    if (!match || /[DL]/.test(match[2])) return [];
+    return [{ name: match[1], size: Number(match[3]) }];
+  });
+}
+
 export async function listRecordings(config, directories) {
   if (config.mode === 'smb') {
     return withSmb(config, async run => {
       const { stdout, stderr } = await run('ls');
       if (/NT_STATUS_/.test(stderr)) throw new Error('SMB listing failed.');
-      return stdout.split('\n').flatMap(line => {
-        const match = /^\s+(.+?)\s+([A-Z]*)\s+(\d+)\s+(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)\s/.exec(line);
-        if (!match) return [];
-        const [, name, flags, size] = match;
-        return recordingName(name) && !/[DL]/.test(flags) ? [{ name, size: Number(size) }] : [];
-      });
+      return smbFileRows(stdout).filter(file => recordingName(file.name));
     });
   }
   const directory = directories[config.mode];
@@ -169,27 +180,37 @@ export async function commitCapture(config, directories, spool, name) {
         if (/NT_STATUS_/.test(result.stdout + result.stderr)) throw new Error('SMB transfer failed');
         return result.stdout;
       });
+      let step = 'smb-upload-failed';
       try {
         if (!/^\/[A-Za-z0-9_./-]+$/.test(spool)) throw new Error('Invalid spool path');
+        const size = (await lstat(spool)).size;
         await remote(`put ${spool} "${temporaryName}"`, 30 * 60_000);
-        const info = await remote(`allinfo "${temporaryName}"`);
-        const size = /stream:\s*\[::\$DATA\],\s*(\d+) bytes/i.exec(info)?.[1];
-        if (Number(size) !== (await lstat(spool)).size) throw new Error('SMB size verification failed');
+        step = 'smb-verification-failed';
+        const listing = await remote(`ls "${temporaryName}"`);
+        if (smbFileRows(listing).find(file => file.name === temporaryName)?.size !== size) {
+          throw new Error('SMB size verification failed');
+        }
+        step = 'smb-rename-failed';
         await remote(`rename "${temporaryName}" "${name}"`);
-      } catch (error) {
+      } catch {
         await remote(`del "${temporaryName}"`).catch(() => {});
-        throw error;
+        throw new StorageError(step);
       }
     });
     return;
   }
   const directory = directories[config.mode];
   const temporary = join(directory, temporaryName);
-  await copyFile(spool, temporary, constants.COPYFILE_EXCL);
+  try {
+    await copyFile(spool, temporary, constants.COPYFILE_EXCL);
+  } catch (error) {
+    if (error.code !== 'EEXIST') await unlink(temporary).catch(() => {});
+    throw new StorageError(error.code === 'ENOSPC' ? 'storage-full' : 'storage-copy-failed');
+  }
   try {
     await rename(temporary, join(directory, name));
-  } catch (error) {
+  } catch {
     await unlink(temporary).catch(() => {});
-    throw error;
+    throw new StorageError('storage-rename-failed');
   }
 }

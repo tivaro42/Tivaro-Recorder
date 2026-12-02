@@ -452,7 +452,7 @@ function storageForm(config, notice) {
 
 function navigation(current) {
   return `<nav class="nav" aria-label="Recorder">
-    ${storage ? `<a href="/" ${current === 'recordings' ? 'aria-current="page"' : ''}>Recordings</a>` : ''}
+    ${storage || captureJobs().length ? `<a href="/" ${current === 'recordings' ? 'aria-current="page"' : ''}>Recordings</a>` : ''}
     <a href="/settings" ${current === 'settings' ? 'aria-current="page"' : ''}>Settings</a>
     <a href="/playlists" ${current === 'playlists' ? 'aria-current="page"' : ''}>Playlists</a>
     <form method="post" action="/logout">
@@ -461,7 +461,9 @@ function navigation(current) {
     </form></nav>`;
 }
 
-let captureJobs = () => [];
+let captureWorker;
+const captureJobs = () => captureWorker?.list() ?? [];
+const removableJob = job => ['completed', 'partial', 'failed', 'missed'].includes(job.status);
 function captureStatus() {
   const reasons = {
     'storage-unconfigured': 'Save a recording destination in Settings.',
@@ -473,6 +475,12 @@ function captureStatus() {
     'provider-private-redirect': 'The provider redirected to a private or reserved address outside the configured playlist servers.',
     'provider-redirect': 'The provider returned an invalid redirect or too many redirects.',
     'unsupported-stream': 'The provider returned an unsupported format. The recorder supports direct MPEG-TS and unencrypted HLS with MPEG-TS segments.',
+    'smb-upload-failed': 'The captured file could not be uploaded to the SMB share.',
+    'smb-verification-failed': 'The recorder could not verify the uploaded file size on the SMB share.',
+    'smb-rename-failed': 'The SMB server did not allow the uploaded file to be renamed.',
+    'storage-full': 'There is insufficient free space at the recording destination.',
+    'storage-copy-failed': 'The captured file could not be copied to the configured directory.',
+    'storage-rename-failed': 'The recording could not be renamed in the configured directory.',
     'storage-write-failed': 'The recording could not be saved to the configured destination.',
     interrupted: 'The recorder restarted before the recording finished.',
   };
@@ -481,15 +489,32 @@ function captureStatus() {
   return `<ul class="recordings">${jobs.map(job => `<li><div>
     <strong>${escapeHtml(job.title)}</strong>
     <small>${escapeHtml(reasons[job.reason] ?? new Date(job.startMs).toLocaleString())}</small></div>
-    <span>${escapeHtml(job.status.charAt(0).toUpperCase() + job.status.slice(1))}</span>
+    <div class="actions"><span>${escapeHtml(job.status.charAt(0).toUpperCase() + job.status.slice(1))}</span>
+      ${removableJob(job) ? `<a class="button secondary" href="/recordings/delete?job=${encodeURIComponent(job.id)}">Delete</a>` : ''}</div>
     </li>`).join('')}</ul>`;
+}
+
+function confirmJobDeletion(response, id) {
+  const job = captureJobs().find(item => item.id === id && removableJob(item));
+  if (!job) {
+    response.writeHead(404).end('Recording job not found.');
+    return;
+  }
+  render(response, 'Delete recording', `${navigation('recordings')}<section class="card setup">
+    <h1>Delete recording?</h1><p>${escapeHtml(job.title)}</p>
+    <p class="muted">This removes the job and any saved recording file.</p>
+    <form method="post" action="/recordings/delete">
+      <input type="hidden" name="token" value="${formToken}">
+      <input type="hidden" name="job" value="${escapeHtml(job.id)}">
+      <div class="actions"><a href="/" class="button secondary">Cancel</a><button class="danger">Delete recording</button></div>
+    </form></section>`);
 }
 
 async function recordingsPage(response, notice = '', confirmName = '') {
   const revision = storageRevision;
   let files;
   try {
-    files = await listRecordings(storage, directories);
+    files = storage ? await listRecordings(storage, directories) : [];
   } catch {
     render(response, 'Recordings', `${navigation('recordings')}<section class="card"><h1>Recordings</h1>
       <h2>Recorder jobs</h2>${captureStatus()}<p role="alert">Could not read the saved destination. <a href="/settings">Check storage settings</a>.</p></section>`, 503);
@@ -525,13 +550,16 @@ async function removeRecording(request, response) {
     response.writeHead(status).end();
     return;
   }
-  if (storageBusy || !storage || fields.get('storage') !== storageRevision) {
+  const jobId = fields.get('job');
+  if (storageBusy || (!jobId && (!storage || fields.get('storage') !== storageRevision))) {
     response.writeHead(409).end('The storage destination changed or is busy. Return to Recordings and try again.');
     return;
   }
   storageBusy = true;
   try {
-    await deleteRecording(storage, directories, fields.get('name'));
+    const name = fields.get('name');
+    if (jobId) await captureWorker.remove(jobId);
+    else if (!await captureWorker.removeSavedFile(name)) await deleteRecording(storage, directories, name);
     response.writeHead(303, { Location: '/?deleted' }).end();
   } catch {
     await recordingsPage(response, 'The recording could not be deleted. Check that it exists and that the recorder has delete permission.');
@@ -627,7 +655,7 @@ async function handleRequest(request, response) {
   }
   const url = new URL(request.url, 'http://localhost');
   if (request.method === 'GET' && url.pathname === '/') {
-    if (storage) await recordingsPage(response, url.searchParams.has('deleted') ? 'Recording deleted.' : '');
+    if (storage || captureJobs().length || url.searchParams.has('deleted')) await recordingsPage(response, url.searchParams.has('deleted') ? 'Recording deleted.' : '');
     else page(response, { mode: 'local' });
     return;
   }
@@ -639,7 +667,10 @@ async function handleRequest(request, response) {
     page(response, storage ?? { mode: 'local' });
     return;
   }
-  if (storage && request.method === 'GET' && url.pathname === '/recordings/delete') {
+  if (request.method === 'GET' && url.pathname === '/recordings/delete') {
+    const job = url.searchParams.get('job');
+    if (job) return confirmJobDeletion(response, job);
+    if (!storage) return response.writeHead(404).end();
     await recordingsPage(response, '', url.searchParams.get('name'));
     return;
   }
@@ -725,7 +756,7 @@ for (const address of listeners) {
 
 poll();
 
-captureJobs = await startCaptureWorker({
+captureWorker = await startCaptureWorker({
   stateDir, directories, getStorage: () => storage, api,
   getAccount: () => identity.recorderId ? {
     recorderId: identity.recorderId, profileUid: identity.profileUid, sources: sourcesForRecorder(),
