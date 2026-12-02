@@ -1,6 +1,7 @@
+import { pipeline } from 'node:stream/promises';
 import { createServer } from 'node:http';
 import { randomBytes, scrypt, scryptSync, timingSafeEqual } from 'node:crypto';
-import { readFile, rename, writeFile } from 'node:fs/promises';
+import { open, readFile, rename, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { isIPv4 } from 'node:net';
 import { networkInterfaces } from 'node:os';
@@ -53,7 +54,15 @@ function recorderFormOrigin(request) {
 const assets = new Map(await Promise.all([
   ['/recorder.css', 'text/css; charset=utf-8'],
   ['/tivaro.png', 'image/png'],
+  ['/watch.js', 'text/javascript; charset=utf-8'],
 ].map(async ([path, type]) => [path, { type, data: await readFile(new URL(`./public${path}`, import.meta.url)) }])));
+assets.set('/hls.min.js', {
+  type: 'text/javascript; charset=utf-8',
+  data: await readFile(new URL('./node_modules/hls.js/dist/hls.min.js', import.meta.url)),
+});
+const watchPath = /^\/recordings\/watch\/([a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})$/;
+const mediaPath = /^\/recordings\/media\/([a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})\/(index\.m3u8|segment-\d{8}\.ts)$/;
+const safeReturn = value => watchPath.test(value ?? '') ? value : '/';
 const validUsername = value => typeof value === 'string' && /^[A-Za-z0-9_.-]{1,32}$/.test(value);
 const adminPath = join(stateDir, 'admin.json');
 const derive = promisify(scrypt);
@@ -165,12 +174,13 @@ function passwordPage(response, notice = '', status = 200, username = '') {
     </form></section>`, status);
 }
 
-function signInPage(response, notice = '', status = 200) {
+function signInPage(response, notice = '', status = 200, returnTo = '/') {
   render(response, 'Sign in', `<section class="card setup">
     <h1>Sign in</h1><p class="muted">Manage your Tivaro Home Recorder.</p>
     ${notice ? `<p class="notice" role="alert">${escapeHtml(notice)}</p>` : ''}
     <form method="post" action="/login">
       <input type="hidden" name="token" value="${formToken}">
+      <input type="hidden" name="return" value="${safeReturn(returnTo)}">
       <label class="field">Username <input name="username" autocomplete="username" maxlength="32" autocapitalize="none" required></label>
       <label class="field">Password <input name="password" type="password" autocomplete="current-password" required></label>
       <button>Sign in</button>
@@ -185,12 +195,12 @@ async function signIn(request, response) {
       return;
     }
     if (!await validPassword(fields.get('username')?.trim(), fields.get('password'))) {
-      signInPage(response, 'The username or password is incorrect.', 401);
+      signInPage(response, 'The username or password is incorrect.', 401, fields.get('return'));
       return;
     }
     sessions.delete(sessionId(request));
     startSession(response);
-    response.writeHead(303, { Location: '/' }).end();
+    response.writeHead(303, { Location: safeReturn(fields.get('return')) }).end();
   } catch {
     if (!response.destroyed) signInPage(response, 'Unable to sign in. Try again.', 500);
   }
@@ -508,8 +518,43 @@ function captureStatus() {
         <input type="hidden" name="token" value="${formToken}">
         <input type="hidden" name="job" value="${escapeHtml(job.id)}">
         <button class="secondary">${job.status === 'recording' ? 'Stop' : 'Cancel'}</button></form>` : ''}
+      ${job.status === 'recording' ? `<a class="button secondary" href="/recordings/watch/${encodeURIComponent(job.id)}">Play from beginning</a>` : ''}
       ${removableJob(job) ? `<a class="button secondary" href="/recordings/delete?job=${encodeURIComponent(job.id)}">Delete</a>` : ''}</div>
     </li>`).join('')}</ul>`;
+}
+
+async function watchRecording(response, id) {
+  const job = captureJobs().find(item => item.id === id && ['recording', 'completed', 'partial'].includes(item.status));
+  if (!job) return response.writeHead(404).end('This recording is unavailable for playback.');
+  if (job.status !== 'recording' && !await captureWorker.playbackAsset(id, 'index.m3u8')) {
+    return response.writeHead(404).end('This recording’s temporary playback window has ended.');
+  }
+  render(response, job.title, `${navigation('recordings')}<section class="card watch">
+    <h1>${escapeHtml(job.title)}</h1>
+    <video controls playsinline preload="metadata" data-manifest="/recordings/media/${id}/index.m3u8"></video>
+    <p class="muted" role="status">Preparing playback from the beginning…</p>
+    <script src="/hls.min.js" defer></script><script src="/watch.js" defer></script>
+    </section>`);
+}
+
+async function sendPlaybackAsset(response, id, name) {
+  const asset = await captureWorker?.playbackAsset(id, name);
+  if (!asset) {
+    const preparing = name === 'index.m3u8' && captureJobs().some(job => job.id === id && job.status === 'recording');
+    return response.writeHead(preparing ? 204 : 404).end();
+  }
+  const file = await open(asset.path, 'r').catch(() => null);
+  if (!file) return response.writeHead(404).end();
+  try {
+    const info = await file.stat();
+    response.writeHead(200, {
+      'Content-Type': name === 'index.m3u8' ? 'application/vnd.apple.mpegurl' : 'video/mp2t',
+      'Content-Length': info.size,
+    });
+    await pipeline(file.createReadStream(), response);
+  } finally {
+    await file.close().catch(() => {});
+  }
 }
 
 function confirmJobDeletion(response, id) {
@@ -639,7 +684,7 @@ async function changeUsername(request, response) {
 
 async function handleRequest(request, response) {
   response.setHeader('Cache-Control', 'no-store');
-  response.setHeader('Content-Security-Policy', "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; style-src 'self'; img-src 'self'");
+  response.setHeader('Content-Security-Policy', "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; style-src 'self'; img-src 'self'; script-src 'self'; connect-src 'self'; media-src 'self' blob:");
   response.setHeader('Referrer-Policy', 'same-origin');
   response.setHeader('X-Content-Type-Options', 'nosniff');
   if (automaticLan) {
@@ -667,11 +712,16 @@ async function handleRequest(request, response) {
     await signIn(request, response);
     return;
   }
+  const url = new URL(request.url, 'http://localhost');
+  const watch = request.method === 'GET' && watchPath.exec(url.pathname);
+  const media = request.method === 'GET' && mediaPath.exec(url.pathname);
   if (!signedIn(request)) {
-    signInPage(response);
+    if (media) response.writeHead(401).end();
+    else signInPage(response, '', 200, watch ? url.pathname : '/');
     return;
   }
-  const url = new URL(request.url, 'http://localhost');
+  if (watch) return watchRecording(response, watch[1]);
+  if (media) return sendPlaybackAsset(response, media[1], media[2]);
   if (request.method === 'GET' && url.pathname === '/') {
     if (storage || captureJobs().length || url.searchParams.has('deleted')) await recordingsPage(response, url.searchParams.has('deleted') ? 'Recording deleted.' : '');
     else page(response, { mode: 'local' });
@@ -780,6 +830,7 @@ poll();
 
 captureWorker = await startCaptureWorker({
   stateDir, directories, getStorage: () => storage, api,
+  playbackHost: automaticLan ? listeners.find(isLanAddress) : (isLanAddress(bind) ? bind : undefined),
   getAccount: () => identity.recorderId ? {
     recorderId: identity.recorderId, profileUid: identity.profileUid, sources: sourcesForRecorder(),
   } : null,

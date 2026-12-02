@@ -4,6 +4,7 @@ import { mkdir, readFile, rename, stat, unlink, writeFile } from 'node:fs/promis
 import { join } from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { requestStream, StreamError, xtreamStream } from './live-stream.mjs';
+import { createPlayback } from './playback.mjs';
 import { commitCapture, deleteRecording, listRecordings, StorageError } from './storage.mjs';
 
 export function xtreamBase(source) {
@@ -58,7 +59,8 @@ function storageKey(dest, directories) {
     ? [dest.mode, dest.host, dest.share, dest.folder ?? ''] : [dest.mode, directories[dest.mode]])).digest('hex');
 }
 const MAX_BYTES = 20 * 1024 ** 3;
-export async function startCaptureWorker({ stateDir, directories, getStorage, getAccount, api }) {
+export async function startCaptureWorker({ stateDir, directories, getStorage, getAccount, api, playbackHost }) {
+  const playback = await createPlayback(stateDir);
   const spool = join(stateDir, 'capture');
   await mkdir(spool, { recursive: true, mode: 0o700 });
   const ledger = join(spool, 'jobs.json');
@@ -83,7 +85,8 @@ export async function startCaptureWorker({ stateDir, directories, getStorage, ge
     return saved;
   }
   const update = job => mutate(current => ({ ...current, [job.id]: job }));
-  const report = (account, job) => api('recordingReport', { ...account, id: job.id, status: job.status, reason: job.reason });
+  const report = (account, job) => api('recordingReport', { ...account, id: job.id, status: job.status, reason: job.reason,
+    playbackHost: job.status === 'recording' ? playbackHost : undefined });
   const removing = new Set();
   async function removeJob(account, requested) {
     const id = requested.id;
@@ -236,6 +239,7 @@ export async function startCaptureWorker({ stateDir, directories, getStorage, ge
     const result = await report(account, job).catch(() => {});
     if (result?.job?.stopRequested) captureState.controller.abort();
     const requestedStop = captureState.controller.signal;
+    let finishPlayback;
     let reason = 'provider-unavailable';
     try {
       if (requestedStop.aborted) {
@@ -255,6 +259,7 @@ export async function startCaptureWorker({ stateDir, directories, getStorage, ge
       const deadline = AbortSignal.timeout(Math.max(1, job.endMs - Date.now()));
       const stop = AbortSignal.any([deadline, requestedStop]);
       let bytes = 0;
+      finishPlayback = await playback.start(job.id, output).catch(() => null);
       try {
         await pipeline(xtreamStream(hls, ts, stop, approvedOrigins), async function* (chunks) {
           for await (const chunk of chunks) {
@@ -265,8 +270,11 @@ export async function startCaptureWorker({ stateDir, directories, getStorage, ge
         }, createWriteStream(output, { flags: 'wx', mode: 0o600 }));
       } catch (error) {
         if (!stop.aborted && (!bytes || !(error instanceof StreamError))) throw error;
+      } finally {
+        captureState.finalizing = true;
+        await finishPlayback?.().catch(() => {});
+        finishPlayback = undefined;
       }
-      captureState.finalizing = true;
       const file = await stat(output).catch(error => {
         if (error.code === 'ENOENT' && requestedStop.aborted) return null;
         throw error;
@@ -283,6 +291,7 @@ export async function startCaptureWorker({ stateDir, directories, getStorage, ge
     } catch (error) {
       await update({ ...job, status: 'failed', stopRequested: false, reason: error instanceof StreamError || error instanceof StorageError ? error.reason : reason });
     } finally {
+      await finishPlayback?.().catch(() => {});
       await unlink(output).catch(() => {});
     }
   }
@@ -293,6 +302,13 @@ export async function startCaptureWorker({ stateDir, directories, getStorage, ge
   }
   tick();
   return {
+    async playbackAsset(id, name) {
+      const job = jobs[id];
+      const account = getAccount();
+      if (!job || !account || job.recorderId !== account.recorderId ||
+          !['recording', 'completed', 'partial'].includes(job.status)) return null;
+      return playback.asset(id, name);
+    },
     list() {
       const account = getAccount();
       return Object.values(jobs).filter(job => job.recorderId === account?.recorderId && job.status !== 'deleted')

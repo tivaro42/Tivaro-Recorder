@@ -64,7 +64,11 @@ supported video files you placed there yourself. **Settings** opens Tivaro
 pairing, storage, the local admin account, and playlist management. Active and recent
 recording jobs are shown above saved files. Use **Cancel** to prevent a
 scheduled job from starting or **Stop** to end an active job and keep captured
-video if available. Use **Delete** on a finished or
+video if available. Choose **Play from beginning** during an active recording
+to watch the live playback copy on the recorder’s web page. Tivaro opens this
+page in your browser when the recorder provides a reachable LAN address. Sign
+in with the recorder’s web credentials. Playback copies are temporary and
+separate from the file saved to SMB or your other destination. Use **Delete** on a finished or
 failed job to remove it from the recorder and the Tivaro library. A deletion
 requested in Tivaro waits for the recorder to acknowledge it. Recorder playlist edits apply locally
 to the approved Xtream source; use Check live channels to query the provider.
