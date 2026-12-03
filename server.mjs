@@ -508,6 +508,12 @@ function recordingProgress(job) {
     <small>${duration(elapsed)} of ${duration(total)}</small></div>`;
 }
 
+const seriesLinkIcon = `<svg role="img" aria-label="Series recording" viewBox="0 0 24 24" width="16" height="16"
+  fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M10 13a5 5 0 0 0 7.5.5l3-3a5 5 0 0 0-7-7l-1.7 1.7"/>
+  <path d="M14 11a5 5 0 0 0-7.5-.5l-3 3a5 5 0 0 0 7 7l1.7-1.7"/>
+</svg>`;
+
 function captureStatus() {
   const reasons = {
     'storage-unconfigured': 'Save a recording destination in Settings.',
@@ -534,7 +540,7 @@ function captureStatus() {
   const ruleIds = new Set(rules.map(rule => rule.id));
   const upcoming = job => ['queued', 'scheduled'].includes(job.status);
   const renderJob = job => `<li><div>
-    <strong>${job.seriesId ? '<span aria-label="Series recording" title="Series recording">↻</span> ' : ''}${escapeHtml(job.title)}${job.episode ? ` · ${escapeHtml(job.episode)}` : ''}</strong>
+    <strong>${job.seriesId ? seriesLinkIcon + ' ' : ''}${escapeHtml(job.title)}${job.episode ? ` · ${escapeHtml(job.episode)}` : ''}</strong>
     <small>${escapeHtml(reasons[job.reason] ?? new Date(job.airingStartMs ?? job.startMs).toLocaleString())}</small>
     ${recordingProgress(job)}</div>
     <div class="actions"><span>${job.captureEndedAtMs && job.status === 'recording' ? 'Saving' : job.stopRequested ? 'Stopping' : upcoming(job) ? 'Upcoming' : escapeHtml(job.status.charAt(0).toUpperCase() + job.status.slice(1))}</span>
@@ -551,7 +557,7 @@ function captureStatus() {
     const episodes = jobs.filter(job => job.seriesId === rule.id)
       .sort((a, b) => Number(upcoming(a)) - Number(upcoming(b)) || (upcoming(a) ? a.startMs - b.startMs : b.startMs - a.startMs));
     return `<details class="recording-series" data-series="${escapeHtml(rule.id)}">
-      <summary><span aria-label="Series recording">↻</span> ${escapeHtml(rule.title)} ·
+      <summary>${seriesLinkIcon} ${escapeHtml(rule.title)} ·
       ${rule.enabled ? `${episodes.length} episodes · ${episodes.filter(upcoming).length} upcoming` : 'Cancelled'}</summary>
       ${episodes.length ? `<ul class="recordings">${episodes.map(renderJob).join('')}</ul>` : '<p>No episodes scheduled or saved yet.</p>'}
       ${rule.enabled ? `<form method="post" action="/recordings/series/cancel">
