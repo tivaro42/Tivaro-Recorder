@@ -529,19 +529,40 @@ function captureStatus() {
     interrupted: 'The recorder restarted before the recording finished.',
   };
   const jobs = captureJobs();
-  if (!jobs.length) return '<p class="muted">No jobs received yet.</p>';
-  return `<ul class="recordings">${jobs.map(job => `<li><div>
-    <strong>${escapeHtml(job.title)}</strong>
-    <small>${escapeHtml(reasons[job.reason] ?? new Date(job.startMs).toLocaleString())}</small>
+  const rules = captureWorker?.series() ?? [];
+  if (!jobs.length && !rules.length) return '<p class="muted">No jobs received yet.</p>';
+  const ruleIds = new Set(rules.map(rule => rule.id));
+  const upcoming = job => ['queued', 'scheduled'].includes(job.status);
+  const renderJob = job => `<li><div>
+    <strong>${job.seriesId ? '<span aria-label="Series recording" title="Series recording">↻</span> ' : ''}${escapeHtml(job.title)}${job.episode ? ` · ${escapeHtml(job.episode)}` : ''}</strong>
+    <small>${escapeHtml(reasons[job.reason] ?? new Date(job.airingStartMs ?? job.startMs).toLocaleString())}</small>
     ${recordingProgress(job)}</div>
-    <div class="actions"><span>${job.captureEndedAtMs && job.status === 'recording' ? 'Saving' : job.stopRequested ? 'Stopping' : escapeHtml(job.status.charAt(0).toUpperCase() + job.status.slice(1))}</span>
+    <div class="actions"><span>${job.captureEndedAtMs && job.status === 'recording' ? 'Saving' : job.stopRequested ? 'Stopping' : upcoming(job) ? 'Upcoming' : escapeHtml(job.status.charAt(0).toUpperCase() + job.status.slice(1))}</span>
       ${!job.stopRequested && !job.captureEndedAtMs && ['queued', 'scheduled', 'recording'].includes(job.status) ? `<form method="post" action="/recordings/stop">
         <input type="hidden" name="token" value="${formToken}">
         <input type="hidden" name="job" value="${escapeHtml(job.id)}">
         <button class="secondary">${job.status === 'recording' ? 'Stop' : 'Cancel'}</button></form>` : ''}
       ${job.status === 'recording' ? `<a class="button secondary" href="/recordings/watch/${encodeURIComponent(job.id)}">Play</a>` : ''}
       ${removableJob(job) ? `<a class="button secondary" href="/recordings/delete?job=${encodeURIComponent(job.id)}">Delete</a>` : ''}</div>
-    </li>`).join('')}</ul><script src="/progress.js" defer></script>`;
+    </li>`;
+  const standalone = jobs.filter(job => !ruleIds.has(job.seriesId))
+    .sort((a, b) => Number(upcoming(a)) - Number(upcoming(b)) || (upcoming(a) ? a.startMs - b.startMs : b.startMs - a.startMs));
+  const groups = rules.map(rule => {
+    const episodes = jobs.filter(job => job.seriesId === rule.id)
+      .sort((a, b) => Number(upcoming(a)) - Number(upcoming(b)) || (upcoming(a) ? a.startMs - b.startMs : b.startMs - a.startMs));
+    return `<details class="recording-series" data-series="${escapeHtml(rule.id)}">
+      <summary><span aria-label="Series recording">↻</span> ${escapeHtml(rule.title)} ·
+      ${rule.enabled ? `${episodes.length} episodes · ${episodes.filter(upcoming).length} upcoming` : 'Cancelled'}</summary>
+      ${episodes.length ? `<ul class="recordings">${episodes.map(renderJob).join('')}</ul>` : '<p>No episodes scheduled or saved yet.</p>'}
+      ${rule.enabled ? `<form method="post" action="/recordings/series/cancel">
+        <input type="hidden" name="token" value="${formToken}">
+        <input type="hidden" name="series" value="${escapeHtml(rule.id)}">
+        <button class="secondary">Cancel series</button></form>` : ''}
+      </details>`;
+  });
+  return `<ul class="recordings">${standalone.map(renderJob).join('')}</ul>
+    ${groups.length ? `<h2>Series recordings</h2>${groups.join('')}` : ''}
+    <script src="/progress.js" defer></script>`;
 }
 
 function playbackAuthorized(request, id) {
@@ -884,6 +905,20 @@ async function handleRequest(request, response) {
     sessions.delete(sessionId(request));
     response.writeHead(303, { Location: '/', 'Set-Cookie': 'tivaro_session=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0' }).end();
     return;
+  }
+  if (request.url === '/recordings/series/cancel') {
+    const { fields, status } = await formFields(request).catch(() => ({ status: 400 }));
+    if (!fields) return response.writeHead(status).end();
+    const id = fields.get('series');
+    if (!captureWorker?.series().some(rule => rule.id === id && rule.enabled)) {
+      return recordingsPage(response, 'This series is already cancelled or unavailable.');
+    }
+    try {
+      await api('recordingSeriesDeviceCancel', { id, recorderId: identity.recorderId, profileUid: identity.profileUid });
+      return response.writeHead(303, { Location: '/' }).end();
+    } catch {
+      return recordingsPage(response, 'Could not cancel the series. Check the recorder account connection.');
+    }
   }
   if (request.url === '/recordings/stop') {
     await stopRecordingJob(request, response);

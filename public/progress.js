@@ -20,3 +20,11 @@ if (markers.length) {
   updateProgress();
   setInterval(updateProgress, 1000);
 }
+
+for (const group of document.querySelectorAll('details[data-series]')) {
+  const key = `series-open:${group.dataset.series}`;
+  try { group.open = sessionStorage.getItem(key) === 'yes'; } catch { /* Storage is optional. */ }
+  group.addEventListener('toggle', () => {
+    try { sessionStorage.setItem(key, group.open ? 'yes' : 'no'); } catch { /* Storage is optional. */ }
+  });
+}

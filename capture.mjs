@@ -49,6 +49,47 @@ export async function liveChannelCount(source) {
   return new Set(channels.map(channel => channel?.stream_id).filter(id => /^\d{1,20}$/.test(id))).size;
 }
 
+const normalizedTitle = value => value.normalize('NFKC').trim().replace(/\s+/g, ' ').toLowerCase();
+export function seriesAirings(rows, rule, now) {
+  if (!Array.isArray(rows)) return [];
+  return rows.flatMap(row => {
+    if (typeof row.title !== 'string') return [];
+    const decoded = /^[A-Za-z0-9+/]+={0,2}$/.test(row.title)
+      ? Buffer.from(row.title, 'base64').toString('utf8') : '';
+    const title = [row.title, decoded].map(value => value.slice(0, 200).trim())
+      .find(value => normalizedTitle(value) === normalizedTitle(rule.title));
+    const startMs = Number(row.start_timestamp) * 1000;
+    const endMs = Number(row.stop_timestamp ?? row.end_timestamp) * 1000;
+    if (!title || !Number.isSafeInteger(startMs) || !Number.isSafeInteger(endMs) ||
+        startMs <= 0 || endMs <= now || endMs <= startMs ||
+        endMs - startMs > 12 * 3600000 || startMs > now + 7 * 86400000) return [];
+    const rawEpisode = String(row.episode_num ?? '');
+    const episode = rawEpisode !== '0' && /^[a-zA-Z0-9_.:-]{1,64}$/.test(rawEpisode) ? rawEpisode : undefined;
+    return [{ sourceId: rule.sourceId, channelId: rule.channelId, title, startMs, endMs, episode }];
+  }).sort((a, b) => a.startMs - b.startMs).slice(0, 24);
+}
+
+async function loadSeriesAirings(playlist, rule, action = 'get_simple_data_table') {
+  const url = xtreamBase(playlist);
+  url.pathname = url.pathname.replace(/\/$/, '') + '/player_api.php';
+  url.search = new URLSearchParams({
+    username: playlist.username, password: playlist.password, action, limit: '200',
+    stream_id: rule.channelId,
+  }).toString();
+  const { response } = await requestStream(url, AbortSignal.timeout(12_000));
+  if (!response.ok || !response.body) throw new Error('Guide unavailable');
+  const chunks = [];
+  let size = 0;
+  for await (const chunk of response.body) {
+    size += chunk.length;
+    if (size > 4 * 1024 ** 2) throw new Error('Guide too large');
+    chunks.push(chunk);
+  }
+  const listings = JSON.parse(Buffer.concat(chunks).toString('utf8')).epg_listings;
+  if (!Array.isArray(listings) || listings.length === 0) throw new Error('Guide unavailable');
+  return seriesAirings(listings, rule, Date.now());
+}
+
 const terminal = new Set(['completed', 'partial', 'failed', 'missed', 'cancelled']);
 export function captureFilename(job) {
   const title = job.title.replace(/[^A-Za-z0-9 _().-]/g, '').trim().slice(0, 100);
@@ -147,6 +188,34 @@ export async function startCaptureWorker({ stateDir, directories, getStorage, ge
     });
   }
 
+  let seriesRules = [];
+  let seriesRefresh = 0;
+  let seriesConfig = '';
+  let refreshingSeries = false;
+  async function refreshSeries(account, sources, rules) {
+    if (refreshingSeries || !sources) return;
+    const config = JSON.stringify([account.recorderId, rules]);
+    if (config === seriesConfig && Date.now() < seriesRefresh) return;
+    seriesConfig = config;
+    seriesRefresh = Date.now() + 15 * 60_000;
+    refreshingSeries = true;
+    try {
+      for (const rule of rules.filter(item => item.enabled)) {
+        if (getAccount()?.recorderId !== account.recorderId) break;
+        const source = sources.find(item => item.id === rule.sourceId);
+        if (!source) continue;
+        const airings = await loadSeriesAirings(source.playlist, rule).catch(() =>
+          loadSeriesAirings(source.playlist, rule, 'get_short_epg').catch(() => []));
+        const knownStarts = airings.map(airing => airing.startMs);
+        for (const airing of airings) {
+          await api('recordingSeriesAiring', { ...account, ...airing, knownStarts, seriesId: rule.id }).catch(() => {});
+        }
+      }
+    } finally {
+      refreshingSeries = false;
+    }
+  }
+
   const work = async () => {
     const current = getAccount();
     if (!current) return;
@@ -165,7 +234,7 @@ export async function startCaptureWorker({ stateDir, directories, getStorage, ge
           else await report(account, stored);
           await mutate(current => {
             const next = { ...current, [job.id]: { ...current[job.id], reported: true } };
-            const old = Object.values(next).filter(item => item.reported && !item.deleting).sort((a, b) => b.endMs - a.endMs).slice(50);
+            const old = Object.values(next).filter(item => item.reported && !item.deleting && (!item.seriesId || item.status === 'deleted')).sort((a, b) => b.endMs - a.endMs).slice(50);
             for (const item of old) delete next[item.id];
             return next;
           });
@@ -175,7 +244,13 @@ export async function startCaptureWorker({ stateDir, directories, getStorage, ge
       }
     }
     try {
-      const { jobs: incoming, deletions = [], stops = [] } = await api('recordingPending', { ...account, playbackHost });
+      const { jobs: incoming, deletions = [], stops = [], rules = [] } = await api('recordingPending', { ...account, playbackHost });
+      seriesRules = rules.map(rule => ({ ...rule, recorderId: account.recorderId }));
+      void refreshSeries(account, sources, rules).catch(() => {});
+      const enabledSeries = new Set(rules.filter(rule => rule.enabled).map(rule => rule.id));
+      for (const job of Object.values(jobs)) {
+        if (job.seriesId && !enabledSeries.has(job.seriesId) && job.status === 'scheduled') await stopJob(account, job);
+      }
       for (const job of stops) await stopJob(account, job);
       for (const job of deletions) {
         try {
@@ -185,8 +260,16 @@ export async function startCaptureWorker({ stateDir, directories, getStorage, ge
         }
       }
       for (const job of incoming) {
-        if (jobs[job.id]) continue;
-        if (job.stopRequested) {
+        const stored = jobs[job.id];
+        if (stored) {
+          if (job.seriesId && stored.status === 'scheduled' && !job.stopRequested &&
+              ['queued', 'scheduled'].includes(job.status) && enabledSeries.has(job.seriesId) &&
+              (stored.endMs !== job.endMs || stored.startMs !== job.startMs || stored.episode !== job.episode)) {
+            await update({ ...stored, ...job, status: 'scheduled' });
+          }
+          continue;
+        }
+        if (job.stopRequested || (job.seriesId && !enabledSeries.has(job.seriesId))) {
           await stopJob(account, job);
           continue;
         }
@@ -322,6 +405,10 @@ export async function startCaptureWorker({ stateDir, directories, getStorage, ge
   }
   tick();
   return {
+    series() {
+      const account = getAccount();
+      return seriesRules.filter(rule => rule.recorderId === account?.recorderId);
+    },
     savedPlayback(id) {
       const job = jobs[id];
       const dest = getStorage();
