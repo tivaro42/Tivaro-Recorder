@@ -127,6 +127,7 @@ export async function startCaptureWorker({ stateDir, directories, getStorage, ge
   }
   const update = job => mutate(current => ({ ...current, [job.id]: job }));
   const report = (account, job) => api('recordingReport', { ...account, id: job.id, status: job.status, reason: job.reason,
+    startMs: job.seriesId ? job.startMs : undefined, endMs: job.seriesId ? job.endMs : undefined,
     playbackHost: ['recording', 'completed', 'partial'].includes(job.status) ? playbackHost : undefined,
     captureStartedAtMs: job.captureStartedAtMs, captureEndedAtMs: job.captureEndedAtMs });
   const captureTimes = state => ({
@@ -338,6 +339,10 @@ export async function startCaptureWorker({ stateDir, directories, getStorage, ge
   async function capture(account, job, source, dest, output, captureState) {
     await update(job);
     const result = await report(account, job).catch(() => {});
+    if (result?.rescheduled && result.job) {
+      await update({ ...job, ...result.job, status: 'scheduled' });
+      return;
+    }
     if (result?.job?.stopRequested) captureState.controller.abort();
     const requestedStop = captureState.controller.signal;
     let finishPlayback;
