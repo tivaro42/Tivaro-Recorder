@@ -46,7 +46,7 @@ export async function liveChannelCount(source) {
   }
   const channels = JSON.parse(Buffer.concat(chunks).toString('utf8'));
   if (!Array.isArray(channels)) throw new Error('Provider did not return a live channel list');
-  return new Set(channels.map(channel => channel?.stream_id).filter(id => /^\d{1,20}$/.test(id))).size;
+  return new Set(channels.map(channel => String(channel?.stream_id ?? '')).filter(id => /^\d{1,20}$/.test(id))).size;
 }
 
 const normalizedTitle = value => value.normalize('NFKC').trim().replace(/\s+/g, ' ').toLowerCase();

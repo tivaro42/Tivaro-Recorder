@@ -28,3 +28,11 @@ for (const group of document.querySelectorAll('details[data-series]')) {
     try { sessionStorage.setItem(key, group.open ? 'yes' : 'no'); } catch { /* Storage is optional. */ }
   });
 }
+
+for (const button of document.querySelectorAll('[data-channel-check]')) {
+  button.form.addEventListener('submit', event => {
+    if (event.submitter !== button) return;
+    button.textContent = 'Checking live channels…';
+    button.setAttribute('aria-busy', 'true');
+  });
+}

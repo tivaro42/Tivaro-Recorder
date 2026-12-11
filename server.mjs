@@ -325,13 +325,14 @@ function playlistsPage(response, notice = '', statusCode = 200) {
           <label class="field">Password <input name="password" type="password" maxlength="512" placeholder="Leave blank to keep saved password"></label>
         </div>
         <div class="actions"><button name="action" value="save">Save playlist</button>
-          <button class="secondary" name="action" value="count" formnovalidate>Check live channels</button></div>
+          <button class="secondary" name="action" value="count" data-channel-check formnovalidate>Check live channels</button></div>
       </form></section>`;
   }).join('');
   render(response, 'Playlists', `${navigation('playlists')}<h1>Playlists</h1>
     <p class="muted">The recorder uses live channels. Changes apply to this Docker recorder.</p>
     ${notice ? `<p class="notice" role="status">${escapeHtml(notice)}</p>` : ''}
-    <div class="sidebar">${content || '<p>Pair an approved Xtream playlist from your Tivaro account to get started.</p>'}</div>`, statusCode);
+    <div class="sidebar">${content || '<p>Pair an approved Xtream playlist from your Tivaro account to get started.</p>'}</div>
+    <script src="/progress.js" defer></script>`, statusCode);
 }
 
 async function updatePlaylist(request, response) {
