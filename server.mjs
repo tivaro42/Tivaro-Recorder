@@ -310,11 +310,11 @@ async function savePlaylistOverride(sourceId, override) {
 function playlistsPage(response, notice = '', statusCode = 200) {
   const sources = sourcesForRecorder()?.filter(source => source.playlist.type === 'XTREAM') ?? [];
   const content = sources.map(({ id, playlist }) => {
-    const count = channelCounts.get(id);
+    const check = channelCounts.get(id);
     let base = '';
     try { base = xtreamBase(playlist).href; } catch { /* Allow editing an invalid saved address. */ }
     return `<section class="card"><h2>${escapeHtml(playlist.name)}</h2>
-      <p class="muted">${count == null ? 'Live channel count unavailable. Select Check live channels.' : `${count.toLocaleString()} live channels`}</p>
+      <p class="muted">${check ? `${check.count.toLocaleString()} live channels · checked ${new Date(check.at).toLocaleString()}` : 'Select Check live channels to count the channels available with the saved provider login.'}</p>
       <form method="post" action="/playlists">
         <input type="hidden" name="token" value="${formToken}">
         <input type="hidden" name="source" value="${escapeHtml(id)}">
@@ -325,7 +325,7 @@ function playlistsPage(response, notice = '', statusCode = 200) {
           <label class="field">Password <input name="password" type="password" maxlength="512" placeholder="Leave blank to keep saved password"></label>
         </div>
         <div class="actions"><button name="action" value="save">Save playlist</button>
-          <button class="secondary" name="action" value="count">Check live channels</button></div>
+          <button class="secondary" name="action" value="count" formnovalidate>Check live channels</button></div>
       </form></section>`;
   }).join('');
   render(response, 'Playlists', `${navigation('playlists')}<h1>Playlists</h1>
@@ -347,8 +347,11 @@ async function updatePlaylist(request, response) {
     if (!source || source.playlist.type !== 'XTREAM') return playlistsPage(response, 'This playlist is no longer approved.', 404);
     const action = fields.get('action');
     if (action === 'count') {
-      channelCounts.set(source.id, await liveChannelCount(source.playlist));
-      return playlistsPage(response, 'Live channel count updated.');
+      const count = await liveChannelCount(source.playlist);
+      channelCounts.set(source.id, { count, at: Date.now() });
+      return playlistsPage(response, count === 0
+        ? 'Provider returned no live channels for the saved login.'
+        : `Provider returned ${count.toLocaleString()} live channels for the saved login.`);
     }
     if (action !== 'save') return playlistsPage(response, 'Unknown playlist action.', 400);
     const name = fields.get('name')?.trim();
@@ -514,6 +517,14 @@ const seriesLinkIcon = `<svg role="img" aria-label="Series recording" viewBox="0
   <path d="M14 11a5 5 0 0 0-7.5-.5l-3 3a5 5 0 0 0 7 7l1.7-1.7"/>
 </svg>`;
 
+const binIcon = '<svg aria-hidden="true" viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 10v7m4-7v7"/></svg>';
+
+function recordingLength(ms) {
+  const minutes = Math.floor(ms / 60_000);
+  if (minutes >= 60) return `${Math.floor(minutes / 60)} h ${minutes % 60} min`;
+  return minutes > 0 ? `${minutes} min` : '&lt;1 min';
+}
+
 function captureStatus() {
   const reasons = {
     'storage-unconfigured': 'Save a recording destination in Settings.',
@@ -535,13 +546,16 @@ function captureStatus() {
     interrupted: 'The recorder restarted before the recording finished.',
   };
   const jobs = captureJobs();
-  const rules = captureWorker?.series() ?? [];
+  const rules = (captureWorker?.series() ?? []).filter(rule => rule.enabled || rule.deleting ||
+    jobs.some(job => job.seriesId === rule.id && ['recording', 'completed', 'partial'].includes(job.status)));
   if (!jobs.length && !rules.length) return '<p class="muted">No jobs received yet.</p>';
   const ruleIds = new Set(rules.map(rule => rule.id));
   const upcoming = job => ['queued', 'scheduled'].includes(job.status);
   const renderJob = job => `<li><div>
     <strong>${job.seriesId ? seriesLinkIcon + ' ' : ''}${escapeHtml(job.title)}${job.episode ? ` · ${escapeHtml(job.episode)}` : ''}</strong>
-    <small>${escapeHtml(reasons[job.reason] ?? new Date(job.airingStartMs ?? job.startMs).toLocaleString())}</small>
+    <small>${escapeHtml(new Date(job.captureStartedAtMs ?? job.airingStartMs ?? job.startMs).toLocaleString())}
+    ${job.captureStartedAtMs && job.captureEndedAtMs >= job.captureStartedAtMs ? ' · ' + recordingLength(job.captureEndedAtMs - job.captureStartedAtMs) : ''}</small>
+    ${reasons[job.reason] ? `<small>${escapeHtml(reasons[job.reason])}</small>` : ''}
     ${recordingProgress(job)}</div>
     <div class="actions"><span>${job.captureEndedAtMs && job.status === 'recording' ? 'Saving' : job.stopRequested ? 'Stopping' : upcoming(job) ? 'Upcoming' : escapeHtml(job.status.charAt(0).toUpperCase() + job.status.slice(1))}</span>
       ${!job.stopRequested && !job.captureEndedAtMs && ['queued', 'scheduled', 'recording'].includes(job.status) ? `<form method="post" action="/recordings/stop">
@@ -551,14 +565,16 @@ function captureStatus() {
       ${job.status === 'recording' ? `<a class="button secondary" href="/recordings/watch/${encodeURIComponent(job.id)}">Play</a>` : ''}
       ${removableJob(job) ? `<a class="button secondary" href="/recordings/delete?job=${encodeURIComponent(job.id)}">Delete</a>` : ''}</div>
     </li>`;
-  const standalone = jobs.filter(job => !ruleIds.has(job.seriesId))
+  const standalone = jobs.filter(job => !ruleIds.has(job.seriesId) && (!job.seriesId || job.status !== 'cancelled'))
     .sort((a, b) => Number(upcoming(a)) - Number(upcoming(b)) || (upcoming(a) ? a.startMs - b.startMs : b.startMs - a.startMs));
   const groups = rules.map(rule => {
     const episodes = jobs.filter(job => job.seriesId === rule.id)
       .sort((a, b) => Number(upcoming(a)) - Number(upcoming(b)) || (upcoming(a) ? a.startMs - b.startMs : b.startMs - a.startMs));
     return `<details class="recording-series" data-series="${escapeHtml(rule.id)}">
       <summary>${seriesLinkIcon} ${escapeHtml(rule.title)} ·
-      ${rule.enabled ? `${episodes.length} episodes · ${episodes.filter(upcoming).length} upcoming` : 'Cancelled'}</summary>
+      ${rule.enabled ? `${episodes.length} episodes · ${episodes.filter(upcoming).length} upcoming` : rule.deleting ? 'Deletion pending' : 'Cancelled'}</summary>
+      <div class="actions series-actions"><a class="button secondary" aria-label="Delete series and recordings"
+        href="/recordings/series/delete?series=${encodeURIComponent(rule.id)}">${binIcon}</a></div>
       ${episodes.length ? `<ul class="recordings">${episodes.map(renderJob).join('')}</ul>` : '<p>No episodes scheduled or saved yet.</p>'}
       ${rule.enabled ? `<form method="post" action="/recordings/series/cancel">
         <input type="hidden" name="token" value="${formToken}">
@@ -704,6 +720,19 @@ function confirmJobDeletion(response, id) {
     </form></section>`);
 }
 
+function confirmSeriesDeletion(response, id) {
+  const rule = captureWorker?.series().find(item => item.id === id);
+  if (!rule) return response.writeHead(404).end('Series not found.');
+  render(response, 'Delete series', `${navigation('recordings')}<section class="card setup">
+    <h1>Delete series and episodes?</h1><p>${escapeHtml(rule.title)}</p>
+    <p>Upcoming episodes will be cancelled and saved recordings will be deleted.</p>
+    <form method="post" action="/recordings/series/delete">
+      <input type="hidden" name="token" value="${formToken}">
+      <input type="hidden" name="series" value="${escapeHtml(rule.id)}">
+      <div class="actions"><a href="/" class="button secondary">Keep series</a><button class="danger">Delete series</button></div>
+    </form></section>`);
+}
+
 async function recordingsPage(response, notice = '', confirmName = '') {
   const revision = storageRevision;
   let files;
@@ -776,14 +805,18 @@ function page(response, config, notice, codeStatus = 200) {
           <input type="hidden" name="token" value="${formToken}">
           <label class="field">Username <input name="username" value="${escapeHtml(admin.username)}"
             autocomplete="username" maxlength="32" autocapitalize="none" spellcheck="false" required></label>
-          <button class="secondary">Save username</button>
+          <label class="field">Current password <input name="current" type="password" autocomplete="current-password" required></label>
+          <label class="field">New password <input name="password" type="password" autocomplete="new-password"
+            minlength="8" maxlength="128" placeholder="Leave blank to keep your password"></label>
+          <label class="field">Confirm new password <input name="confirmation" type="password" autocomplete="new-password" maxlength="128"></label>
+          <button class="secondary">Save admin account</button>
         </form>
       </section></aside>
       <section class="card">${storageForm(config, notice)}</section></div>`, codeStatus);
 }
 
 let accountBusy = false;
-async function changeUsername(request, response) {
+async function changeAdminAccount(request, response) {
   if (accountBusy) {
     response.writeHead(409).end('An account update is already running.');
     return;
@@ -800,14 +833,22 @@ async function changeUsername(request, response) {
       page(response, storage ?? { mode: 'local' }, 'Enter a username of 1 to 32 supported characters.', 400);
       return;
     }
-    if (username !== admin.username) {
-      await persistAdmin(username, admin.salt, admin.hash);
+    const password = fields.get('password') ?? '';
+    if (password !== (fields.get('confirmation') ?? '') || (password && (password.length < 8 || password.length > 128))) {
+      return page(response, storage ?? { mode: 'local' }, 'Enter a matching new password of 8 to 128 characters.', 400);
+    }
+    if (!await validPassword(admin.username, fields.get('current'))) {
+      return page(response, storage ?? { mode: 'local' }, 'The current password could not be verified.', 403);
+    }
+    if (username !== admin.username || password) {
+      const salt = password ? randomBytes(16) : admin.salt;
+      await persistAdmin(username, salt, password ? await derive(password, salt, 32) : admin.hash);
       sessions.clear();
       startSession(response);
     }
-    response.writeHead(303, { Location: '/settings' }).end();
+    response.writeHead(303, { Location: '/settings?account=saved' }).end();
   } catch {
-    if (!response.destroyed) page(response, storage ?? { mode: 'local' }, 'Could not save the username.', 500);
+    if (!response.destroyed) page(response, storage ?? { mode: 'local' }, 'Could not save the admin account.', 500);
   } finally {
     accountBusy = false;
   }
@@ -888,8 +929,11 @@ async function handleRequest(request, response) {
     return;
   }
   if (request.method === 'GET' && url.pathname === '/settings') {
-    page(response, storage ?? { mode: 'local' });
+    page(response, storage ?? { mode: 'local' }, url.searchParams.get('account') === 'saved' ? 'Admin account saved.' : '');
     return;
+  }
+  if (request.method === 'GET' && url.pathname === '/recordings/series/delete') {
+    return confirmSeriesDeletion(response, url.searchParams.get('series'));
   }
   if (request.method === 'GET' && url.pathname === '/recordings/delete') {
     const job = url.searchParams.get('job');
@@ -912,18 +956,20 @@ async function handleRequest(request, response) {
     response.writeHead(303, { Location: '/', 'Set-Cookie': 'tivaro_session=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0' }).end();
     return;
   }
-  if (request.url === '/recordings/series/cancel') {
+  if (['/recordings/series/cancel', '/recordings/series/delete'].includes(request.url)) {
     const { fields, status } = await formFields(request).catch(() => ({ status: 400 }));
     if (!fields) return response.writeHead(status).end();
     const id = fields.get('series');
-    if (!captureWorker?.series().some(rule => rule.id === id && rule.enabled)) {
-      return recordingsPage(response, 'This series is already cancelled or unavailable.');
+    const deleting = request.url.endsWith('/delete');
+    if (!captureWorker?.series().some(rule => rule.id === id && (deleting || rule.enabled))) {
+      return recordingsPage(response, 'This series is no longer available.');
     }
     try {
-      await api('recordingSeriesDeviceCancel', { id, recorderId: identity.recorderId, profileUid: identity.profileUid });
-      return response.writeHead(303, { Location: '/' }).end();
+      await api(deleting ? 'recordingSeriesDeviceDelete' : 'recordingSeriesDeviceCancel',
+        { id, recorderId: identity.recorderId, profileUid: identity.profileUid });
+      return recordingsPage(response, deleting ? 'Series deletion requested.' : 'Series cancelled.');
     } catch {
-      return recordingsPage(response, 'Could not cancel the series. Check the recorder account connection.');
+      return recordingsPage(response, 'Could not update this series. Check the recorder account connection.');
     }
   }
   if (request.url === '/recordings/stop') {
@@ -939,7 +985,7 @@ async function handleRequest(request, response) {
     return;
   }
   if (request.url === '/account') {
-    await changeUsername(request, response);
+    await changeAdminAccount(request, response);
     return;
   }
   if (request.url !== '/storage') {
