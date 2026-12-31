@@ -1,3 +1,4 @@
+import { localRecorder } from './local.mjs';
 import { pipeline } from 'node:stream/promises';
 import { createServer } from 'node:http';
 import { createHash, createHmac, randomBytes, scrypt, scryptSync, timingSafeEqual } from 'node:crypto';
@@ -410,7 +411,7 @@ async function refresh() {
       return;
     }
     if (result.expired && expiresAtMs) {
-      await save(newIdentity());
+      await save({...newIdentity(),cloud:true});
       expiresAtMs = 0;
     }
     if (!expiresAtMs) {
@@ -421,7 +422,7 @@ async function refresh() {
   } catch (error) {
     if (error.code === 'recorder-sign-in-required') {
       approvedSources = undefined;
-      await save(newIdentity());
+      await save({...newIdentity(),cloud:true});
       expiresAtMs = 0;
       status = 'Recorder access revoked or expired. Preparing a new pairing code.';
     } else {
@@ -477,6 +478,7 @@ function navigation(current) {
     </form></nav>`;
 }
 
+const lan = await localRecorder({stateDir, directories, getStorage:()=>storage, isLanAddress});
 let captureWorker;
 const captureJobs = () => captureWorker?.list() ?? [];
 const removableJob = job => ['completed', 'partial', 'failed', 'missed', 'cancelled'].includes(job.status);
@@ -799,8 +801,9 @@ function page(response, config, notice, codeStatus = 200) {
   render(response, name, `${navigation('settings')}<h1>${escapeHtml(name)}</h1>
     <div class="dashboard"><aside class="sidebar"><section class="card">
       <h2>Tivaro connection</h2>
-      <p class="muted">${escapeHtml(status)}</p>${pairing}
+      ${cloudEnabled?`<p class="muted">${escapeHtml(status)}</p>${pairing}`:`<form method="post" action="/enable-cloud"><input type="hidden" name="token" value="${formToken}"><button>Enable Google remote recording</button></form>`}
       <div class="actions"><a href="/settings">Refresh status</a><a href="/playlists">Manage playlists</a></div></section>
+      ${lan.form(formToken,escapeHtml)}
       <section class="card"><h2>Admin account</h2>
         <form method="post" action="/account">
           <input type="hidden" name="token" value="${formToken}">
@@ -877,6 +880,7 @@ async function handleRequest(request, response) {
     await setupAdmin(request, response);
     return;
   }
+  if (request.url === '/lan/jobs') return lan.handle(request,response);
   if (request.method === 'POST' && !recorderFormOrigin(request)) {
     response.writeHead(403).end('Open the recorder by its Docker host IP address to save changes.');
     return;
@@ -945,6 +949,28 @@ async function handleRequest(request, response) {
   }
   if (request.method !== 'POST') {
     response.writeHead(404).end();
+    return;
+  }
+  if (request.url === '/enable-cloud') {
+    const { fields } = await formFields(request);
+    if (!fields) return response.writeHead(403).end();
+    if (!cloudEnabled) {
+      await save({...identity,cloud:true});
+      cloudEnabled=true;
+      poll();
+    }
+    return response.writeHead(303,{Location:'/settings'}).end();
+  }
+  if (request.url === '/lan') {
+    const { fields } = await formFields(request);
+    if (!fields) return response.writeHead(403).end();
+    if (playlistsBusy) return response.writeHead(409).end();
+    playlistsBusy=true;
+    try {
+      await lan.configure(fields);
+      response.writeHead(303,{Location:'/settings'}).end();
+    } catch {page(response, storage??{mode:'local'},'Cannot save the local playlist. Check Xtream credentials and pending recordings.',400);}
+    finally {playlistsBusy=false;}
     return;
   }
   if (request.url === '/logout') {
@@ -1034,6 +1060,26 @@ async function handleRequest(request, response) {
   }
 }
 
+const cloudWorker = await startCaptureWorker({
+  stateDir, directories, getStorage: () => storage, api,
+  playbackHost: automaticLan ? listeners.find(isLanAddress) : (isLanAddress(bind) ? bind : undefined),
+  getAccount: () => identity.recorderId ? {
+    recorderId: identity.recorderId, profileUid: identity.profileUid, sources: sourcesForRecorder(),
+  } : null,
+});
+
+let cloudEnabled=Boolean(identity.recorderId || identity.cloud);
+if(cloudEnabled) poll();
+const forJob=id=>lan.worker.list().some(j=>j.id===id)?lan.worker:cloudWorker;
+captureWorker={
+  list:()=>[...lan.worker.list(),...cloudWorker.list()].sort((a,b)=>b.startMs-a.startMs),
+  series:()=>cloudWorker.series(),
+  savedPlayback:id=>forJob(id).savedPlayback(id),
+  playbackAsset:(id,file)=>forJob(id).playbackAsset(id,file),
+  stop:id=>forJob(id).stop(id),
+  remove:id=>forJob(id).remove(id),
+  removeSavedFile:name=>forJob(name.slice(-39,-3)).removeSavedFile(name)
+};
 for (const address of listeners) {
   createServer((request, response) => {
     handleRequest(request, response).catch(() => {
@@ -1042,13 +1088,3 @@ for (const address of listeners) {
     });
   }).listen(port, address);
 }
-
-poll();
-
-captureWorker = await startCaptureWorker({
-  stateDir, directories, getStorage: () => storage, api,
-  playbackHost: automaticLan ? listeners.find(isLanAddress) : (isLanAddress(bind) ? bind : undefined),
-  getAccount: () => identity.recorderId ? {
-    recorderId: identity.recorderId, profileUid: identity.profileUid, sources: sourcesForRecorder(),
-  } : null,
-});

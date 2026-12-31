@@ -1,0 +1,21 @@
+services:
+  recorder:
+    build: .
+    image: tivaro-recorder:1.1.59-local
+    pull_policy: never
+    restart: unless-stopped
+    init: true
+    network_mode: host
+    environment:
+      RECORDER_DISCOVER_LAN: "1"
+    tmpfs:
+      - /tmp:size=16m,mode=1777
+    volumes:
+      - recorder-state:/state
+      - recordings-data:/local-recordings
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    read_only: true
+volumes:
+  recorder-state:
+  recordings-data:

@@ -1,13 +1,12 @@
 # Tivaro Home Recorder setup
 
-The recorder provides Tivaro browser pairing and storage setup. It requires the
-Tivaro Firebase Hosting site and account API. Google-account capture requires
-the recording-job API update. Playback is pending.
+## Build this preview on Linux
 
-## Deploy in Dockhand
+From the extracted source folder run `docker compose -f compose.local.yaml up -d --build`.
+For upgrades keep the existing Compose project name, mounts and volumes.
+The standard compose.yaml pulls the published image and may predate this preview.
 
-Paste [compose.yaml](compose.yaml) into a Dockhand stack on a Linux Docker
-host and deploy it. Open `http://<docker-host-ip>:8787` on your home network.
+Open `http://<docker-host-ip>:8787` on your home network.
 The recorder discovers the private IPv4 address on the host's default-route
 interface. The first page asks you to choose an admin username and password of at least eight
 characters. Existing accounts keep their credentials. Change your username
@@ -20,7 +19,16 @@ private IPv4 addresses. Keep it off the public internet. If Docker runs in a
 VM, use the Docker VM's LAN address. The state volume preserves your
 existing password, pairing, and storage settings on redeploy.
 
-## Pair and choose storage
+## Record on your local network
+
+1. In Settings choose and test storage as described below.
+2. Save one local Xtream playlist. Keep its device key private. The state volume contains the playlist credentials and key.
+3. In Tivaro Preview 56 open Settings → Recordings → Tivaro Home Recorder. Choose the matching Xtream playlist and enter the private IPv4 address, port and device key. Choose **Test and connect locally**.
+4. Choose **Record on Home Recorder** on a live or upcoming programme. Docker must remain running with access to the provider. Keep clocks synchronised. Requests are authenticated but HTTP exposes programme information to observers. Use only a trusted LAN.
+
+## Optional Google remote recording
+
+Click **Enable Google remote recording** in the recorder settings. This requires Tivaro's hosted account and recording services. In the app choose **Sign in with Google**, approve the same profile, check approval and select the matching approved source. Local and remote schedules are separate. Avoid overlapping bookings across modes if your provider limits connections.
 
 1. Click **Open Tivaro sign-in**. Select a profile, check the code, and approve
    the live IPTV sources the recorder may fetch.
@@ -82,7 +90,7 @@ The recorder follows public CDN destinations automatically. Private delivery
 addresses are allowed when configured as playlist servers. SMB
 recordings spool to the Docker state volume and transfer after capture.
 
-Local discovery, account-free recording, streamed playback and resume sync
+Automatic discovery and resume sync
 are outside this preview.
 
 ## Image publishing

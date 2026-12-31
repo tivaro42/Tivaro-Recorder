@@ -410,6 +410,14 @@ export async function startCaptureWorker({ stateDir, directories, getStorage, ge
   }
   tick();
   return {
+    async enqueue(job) {
+      await mutate(current => {
+        if (job.recorderId !== 'local' || getAccount()?.recorderId !== 'local' || current[job.id]) throw Error('Duplicate or invalid booking');
+        const queued = Object.values(current).filter(j => ['scheduled','recording'].includes(j.status));
+        if (queued.length >= 100 || queued.some(j => j.startMs < job.endMs && j.endMs > job.startMs)) throw Error('Schedule conflict');
+        return {...current,[job.id]:job};
+      });
+    },
     series() {
       const account = getAccount();
       return seriesRules.filter(rule => rule.recorderId === account?.recorderId);
